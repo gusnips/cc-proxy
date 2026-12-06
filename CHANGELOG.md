@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.19 (2026-12-06)
+
+- You can now see the monitor in the README before installing cc-proxy. The 10-second demo shows one account waiting for its limit to reset while another handles a request. Run `cc-proxy demo` to try it without signing in. This release does not change how the proxy works.
+
 ## v0.4.18 (2026-11-17)
 
 - OpenAI API is now built in. Run `cc-proxy auth login openai-api` and `cc-proxy use openai-api` to fetch the models your key can access and use them from Claude Code. API requests are billed separately from ChatGPT. Use the `openai-api/` prefix to pick API models directly. Bare `gpt-*` requests keep their existing routes.
