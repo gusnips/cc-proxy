@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.20 (2026-12-12)
+
+- `cc-proxy models refresh codex` now looks up the latest stable Codex version before asking for models. New models such as `gpt-6.3-astra` can show up without a cc-proxy update. If either request fails, cc-proxy keeps your last saved list.
+
 ## v0.4.19 (2026-12-06)
 
 - You can now see the monitor in the README before installing cc-proxy. The 10-second demo shows one account waiting for its limit to reset while another handles a request. Run `cc-proxy demo` to try it without signing in. This release does not change how the proxy works.

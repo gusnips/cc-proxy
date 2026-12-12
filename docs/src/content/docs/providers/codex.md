@@ -36,6 +36,8 @@ To see how much of your 5-hour and weekly limits you have used, and when they re
 
 Run `cc-proxy models refresh codex` to fetch the current list from OpenAI using your saved cc-proxy sign-in. You don't need the Codex CLI. Run `cc-proxy models list codex` to see the models, or pick one in Claude Code with `/model` while your active provider is Codex. Model access depends on your ChatGPT account.
 
+Codex returns different lists for different client versions. The proxy looks up the latest stable version of `@openai/codex` on npm at each refresh. It does not send your sign-in to npm. If you use an npm mirror, set `CCP_CODEX_NPM_REGISTRY` to its base URL. If the lookup or refresh fails, the proxy keeps its last saved list.
+
 Claude-style names go to the newest Codex model of the matching family: `fable` to astra, `opus` to sol, `sonnet` to terra and `haiku` to luna. The name can carry any version, such as `claude-sonnet-5-5`, so a new Claude release needs no update. A refreshed list can update automatic choices without a restart. Use `cc-proxy models choose codex` to keep a specific model for each name.
 
 Append `-fast` to a Codex model to request `service_tier: "priority"`. For example, `gpt-6-sol-fast` sends `gpt-6-sol` with the priority tier. Models from the catalog and unlisted `gpt-*` IDs also accept this suffix.
