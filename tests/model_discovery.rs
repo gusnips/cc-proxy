@@ -229,12 +229,21 @@ fn codex_refresh_loads_cloud_models_without_touching_the_cli_cache() {
         (200, json!({"models": []})),
         (503, json!({})),
     ]);
+    let (registry_url, registry) = mock(vec![
+        (200, json!({"version": "1.2.3"})),
+        (200, json!({"version": "1.2.4"})),
+        (200, json!({"version": "1.2.5"})),
+        (503, json!({})),
+    ]);
     let base_url = format!("{url}/backend-api/codex/responses/");
     let refresh = || {
         cli(
             config.path(),
             &["models", "refresh", "codex"],
-            &[("CCP_CODEX_BASE_URL", &base_url)],
+            &[
+                ("CCP_CODEX_BASE_URL", &base_url),
+                ("CCP_CODEX_NPM_REGISTRY", &registry_url),
+            ],
         )
     };
     let output = refresh();
@@ -257,15 +266,28 @@ fn codex_refresh_loads_cloud_models_without_touching_the_cli_cache() {
     ] {
         assert!(!listing.contains(absent));
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         let failed = refresh();
         assert!(!failed.status.success());
         assert!(String::from_utf8_lossy(&failed.stderr).contains("The saved list has not changed"));
         assert_eq!(std::fs::read(&saved).unwrap(), before);
     }
     assert_eq!(std::fs::read(cli_cache).unwrap(), old);
-    for request in upstream.join().unwrap() {
-        assert!(request.starts_with("GET /backend-api/codex/models?client_version="));
+    for request in registry.join().unwrap() {
+        let request = request.to_ascii_lowercase();
+        assert!(request.starts_with("get /@openai%2fcodex/latest "));
+        assert!(!request.contains("authorization:") && !request.contains("chatgpt-account-id:"));
+    }
+    for (request, version) in upstream
+        .join()
+        .unwrap()
+        .iter()
+        .zip(["1.2.3", "1.2.4", "1.2.5"])
+    {
+        assert!(request.starts_with(&format!(
+            "GET /backend-api/codex/models?client_version={version} "
+        )));
+        assert!(request.contains(&format!("version: {version}\r\n")));
         assert!(request.contains("authorization: Bearer test-access"));
         assert!(
             request

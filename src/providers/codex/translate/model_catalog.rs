@@ -104,6 +104,35 @@ pub(crate) fn refresh_models() -> Result<Vec<String>> {
     )
 }
 
+async fn latest_client_version(client: &reqwest::Client) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Release {
+        version: String,
+    }
+
+    let registry = std::env::var("CCP_CODEX_NPM_REGISTRY")
+        .unwrap_or_else(|_| "https://registry.npmjs.org".to_string());
+    let release: Release = client
+        .get(format!(
+            "{}/@openai%2Fcodex/latest",
+            registry.trim_end_matches('/')
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let parts: Vec<_> = release.version.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("The npm registry did not return a stable Codex version.");
+    }
+    Ok(release.version)
+}
+
 fn refresh_and_save() -> Result<Vec<String>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -118,19 +147,21 @@ fn refresh_and_save() -> Result<Vec<String>> {
         let path = url.path().trim_end_matches('/');
         let root = path.strip_suffix("/responses").unwrap_or(path);
         url.set_path(&format!("{root}/models"));
-        // Codex expects a Codex protocol version, not the cc-proxy version.
-        // This is the released Codex version used to verify the wire format.
-        const CLIENT_VERSION: &str = "0.169.0";
         let headers = super::super::client::build_codex_read_headers(&auth)
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        let response = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
-            .build()?
+            .build()?;
+        // The catalog depends on the Codex version, not the cc-proxy version.
+        let client_version = latest_client_version(&client)
+            .await
+            .context("Could not look up the latest Codex version from the npm registry.")?;
+        let response = client
             .get(url)
-            .query(&[("client_version", CLIENT_VERSION)])
+            .query(&[("client_version", &client_version)])
             .headers(headers)
-            .header("version", CLIENT_VERSION)
+            .header("version", &client_version)
             .header("originator", config::codex_originator(ORIGINATOR))
             .send()
             .await
