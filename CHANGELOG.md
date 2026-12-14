@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.21 (2026-12-14)
+
+- After a Codex connection drops before reply output, HTTP streaming retries get the normal response timeout instead of cutting off at 60 seconds. The proxy still limits retries and won't replay a partial reply.
+
 ## v0.4.20 (2026-12-12)
 
 - `cc-proxy models refresh codex` now looks up the latest stable Codex version before asking for models. New models such as `gpt-6.3-astra` can show up without a cc-proxy update. If either request fails, cc-proxy keeps your last saved list.
