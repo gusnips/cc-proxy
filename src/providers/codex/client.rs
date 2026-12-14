@@ -1354,7 +1354,6 @@ impl CodexHttpClient {
                     if !super::wait_for_codex_retry(
                         retries,
                         MAX_BUFFERED_TRANSPORT_RETRIES,
-                        None,
                         error.retry_after.as_deref(),
                         Some(ctx),
                     )
@@ -1445,7 +1444,7 @@ impl CodexHttpClient {
     ) -> Result<super::websocket::CodexWebSocketEventReceiver, CodexError> {
         let reservation =
             continuation.map(super::continuation::ContinuationReservation::from_public_candidate);
-        self.stream_codex_auto_events_for_owner(body, ctx, reservation.as_ref(), None)
+        self.stream_codex_auto_events_for_owner(body, ctx, reservation.as_ref())
             .await
             .map(super::websocket::CodexWebSocketEventStream::into_receiver)
     }
@@ -1455,17 +1454,11 @@ impl CodexHttpClient {
         body: &ResponsesRequest,
         ctx: &RequestContext,
         continuation: Option<&super::continuation::ContinuationReservation>,
-        recovery_deadline: Option<tokio::time::Instant>,
     ) -> Result<super::websocket::CodexWebSocketEventStream, CodexError> {
         let mut websocket = self
             .stream_codex_websocket_events_for_owner(body, ctx, continuation)
             .await?;
-        // On a retry, a socket that accepts and then stays silent must not
-        // outlast the recovery budget.
-        let Ok(first) = super::await_recovery(websocket.recv(), recovery_deadline).await else {
-            return Err(super::recovery_timeout_error());
-        };
-        match first {
+        match websocket.recv().await {
             Some(Err(err)) if should_fallback_to_http(&err) => {
                 self.stream_codex_http_events_for_owner(body, ctx).await
             }
@@ -1865,7 +1858,7 @@ impl CodexHttpClient {
                     let can_retry = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
-                        ready = super::wait_for_codex_retry(retries, MAX_BUFFERED_TRANSPORT_RETRIES, None, retry_error.retry_after.as_deref(), Some(&ctx)) => ready,
+                        ready = super::wait_for_codex_retry(retries, MAX_BUFFERED_TRANSPORT_RETRIES, retry_error.retry_after.as_deref(), Some(&ctx)) => ready,
                     };
                     if !can_retry {
                         let _ = tx.send(Err(retry_error)).await;
@@ -1936,7 +1929,6 @@ impl CodexHttpClient {
         let mut active_continuation = continuation.cloned();
         let mut auth_refresh_attempted = false;
         let mut transport_failures = 0u32;
-        let mut retry_deadline = None;
         loop {
             let attempt = async {
                 match transport {
@@ -2046,9 +2038,7 @@ impl CodexHttpClient {
                     }
                 }
             };
-            let result = super::await_recovery(attempt, retry_deadline)
-                .await
-                .map_err(|()| http_recovery_timeout_error())?;
+            let result = attempt.await;
 
             if should_refresh_after_unauthorized(&result, auth_refresh_attempted, transport) {
                 auth_refresh_attempted = true;
@@ -2128,10 +2118,9 @@ impl CodexHttpClient {
                 }
                 Err(err) => {
                     if !retryable_http_stream_error(&err)
-                        || !super::wait_for_recovery_retry(
+                        || !super::wait_for_codex_retry(
                             transport_failures,
                             MAX_BUFFERED_TRANSPORT_RETRIES,
-                            &mut retry_deadline,
                             err.retry_after.as_deref(),
                             Some(ctx),
                         )
@@ -3122,13 +3111,6 @@ fn codex_usage_limit_error(
             .map(|(_, value)| value.clone()),
         usage_limit: Some(Box::new(limit)),
         origin,
-    }
-}
-
-fn http_recovery_timeout_error() -> CodexError {
-    CodexError {
-        origin: CodexErrorOrigin::Http,
-        ..super::recovery_timeout_error()
     }
 }
 
@@ -4622,7 +4604,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_send_retry_allows_slow_headers_only_for_streaming() {
+    async fn http_send_retry_allows_slow_headers_for_streaming_and_buffered() {
         for buffered in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -4635,15 +4617,14 @@ mod tests {
                 let (mut replacement, _) = listener.accept().await.unwrap();
                 read_http_request(&mut replacement).await;
                 accepted_tx.send(()).unwrap();
-                if finish_rx.await.is_ok() {
-                    let body = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered\",\"status\":\"completed\"}}\n\n";
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    replacement.write_all(head.as_bytes()).await.unwrap();
-                    replacement.write_all(body).await.unwrap();
-                }
+                finish_rx.await.unwrap();
+                let body = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered\",\"status\":\"completed\"}}\n\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                replacement.write_all(head.as_bytes()).await.unwrap();
+                replacement.write_all(body).await.unwrap();
             });
             let mut client = authenticated_http_test_client(format!("http://{addr}/responses"));
             client.header_timeout_ms = 90_000;
@@ -4675,20 +4656,10 @@ mod tests {
             accepted_rx.await.unwrap();
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(70)).await;
-            if buffered {
-                let error = request.await.unwrap().unwrap_err();
-                assert_eq!(error.status, 503);
-                assert!(error.message.contains("60 seconds"), "{error:?}");
-                drop(finish_tx);
-            } else {
-                finish_tx.send(()).unwrap();
-                tokio::time::resume();
-                request.await.unwrap().unwrap();
-            }
+            finish_tx.send(()).unwrap();
+            tokio::time::resume();
+            request.await.unwrap().unwrap();
             server.await.unwrap();
-            if buffered {
-                tokio::time::resume();
-            }
         }
     }
 
@@ -5889,7 +5860,6 @@ mod tests {
                 &buffered_test_request(),
                 &http_test_context(),
                 None,
-                None,
             )
             .await
             .unwrap();
@@ -5901,40 +5871,6 @@ mod tests {
         }
         assert!(saw_thinking);
         assert_eq!(stream.transport(), ActualTransport::Http);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn auto_retry_stops_at_recovery_deadline_when_websocket_stays_silent() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
-            next_websocket_json(&mut websocket).await;
-            let _ = release_rx.await;
-        });
-        let client = Arc::new(authenticated_http_test_client(format!(
-            "http://{addr}/responses"
-        )));
-
-        let started = tokio::time::Instant::now();
-        let result = client
-            .stream_codex_auto_events_for_owner(
-                &buffered_test_request(),
-                &http_test_context(),
-                None,
-                Some(started + Duration::from_millis(200)),
-            )
-            .await;
-
-        let Err(error) = result else {
-            panic!("a silent retry socket must not outlast the recovery budget");
-        };
-        assert_eq!(error.status, 503);
-        assert!(started.elapsed() < Duration::from_secs(2));
-        drop(release_tx);
         server.await.unwrap();
     }
 

@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.22 (2026-12-14)
+
+- Codex retries now use the normal timeout for each connection, over WebSocket and HTTP, with or without streaming. The proxy no longer cuts recovery off after 60 seconds. It still limits retries and won't replay partial replies.
+
 ## v0.4.21 (2026-12-14)
 
 - After a Codex connection drops before reply output, HTTP streaming retries get the normal response timeout instead of cutting off at 60 seconds. The proxy still limits retries and won't replay a partial reply.

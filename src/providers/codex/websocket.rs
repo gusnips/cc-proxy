@@ -964,20 +964,11 @@ pub(super) async fn codex_websocket_request(
         used_pooled = false;
     }
 
-    guard
-        .send(Message::Text(body_json))
+    send_websocket_request(&mut guard, body_json, idle_timeout_ms)
         .await
-        .map_err(|error| {
+        .inspect_err(|_| {
             if let Some(owner) = pool_owner {
                 pool_remove_entry(owner, &entry);
-            }
-            CodexError {
-                status: 0,
-                message: format!("WebSocket send error: {error}"),
-                detail: None,
-                retry_after: None,
-                usage_limit: None,
-                origin: CodexErrorOrigin::WebSocket,
             }
         })?;
 
@@ -1173,6 +1164,31 @@ fn pooled_validation_error(detail: String) -> CodexError {
     }
 }
 
+async fn send_websocket_request(
+    ws: &mut CodexWebSocketStream,
+    body_json: String,
+    timeout_ms: u64,
+) -> Result<(), CodexError> {
+    let message = match tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        ws.send(Message::Text(body_json)),
+    )
+    .await
+    {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => format!("WebSocket send error: {error}"),
+        Err(_) => format!("Timed out sending Codex request after {timeout_ms}ms"),
+    };
+    Err(CodexError {
+        status: 0,
+        message,
+        detail: None,
+        retry_after: None,
+        usage_limit: None,
+        origin: CodexErrorOrigin::WebSocket,
+    })
+}
+
 pub(super) fn start_codex_websocket_events(
     ready: ReadyWebSocket,
     body_value: &serde_json::Value,
@@ -1206,22 +1222,18 @@ pub(super) fn start_codex_websocket_events(
             idle_timeout_ms,
         } = ready;
         let pool_owner = reservation_pool_owner(reservation.as_ref());
-        if let Err(error) = guard.send(Message::Text(body_json)).await {
+        let sent = tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            result = send_websocket_request(&mut guard, body_json, idle_timeout_ms) => result,
+        };
+        if let Err(error) = sent {
             drop(guard);
             if let Some(owner) = pool_owner {
                 pool_remove_entry(owner, &entry);
             }
             socket_id_publisher.publish(None);
-            let _ = tx
-                .send(Err(CodexError {
-                    status: 0,
-                    message: format!("WebSocket send error: {error}"),
-                    detail: None,
-                    retry_after: None,
-                    usage_limit: None,
-                    origin: CodexErrorOrigin::WebSocket,
-                }))
-                .await;
+            let _ = tx.send(Err(error)).await;
             return;
         }
         let (reusable, terminal_item) =

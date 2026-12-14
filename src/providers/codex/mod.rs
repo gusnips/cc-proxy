@@ -59,7 +59,6 @@ use self::translate::request::{
 
 const MAX_RETRYABLE_LIVE_STREAM_RETRIES: u32 = 3;
 const MAX_EMPTY_COMPLETION_RETRIES: u32 = 2;
-const RECOVERY_RETRY_BUDGET: Duration = Duration::from_secs(60);
 const EMPTY_CODEX_COMPLETION_DETAIL: &str = "empty_codex_completion";
 const LIVE_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 use self::translate::stream::translate_stream_bytes_with_traffic;
@@ -542,16 +541,7 @@ impl CodexProvider {
         let mut continuation = Some(continuation);
         let mut attempt = 0_u32;
         let successful_tool_tail = tail_is_successful_tool_result(&body);
-        let mut retry_deadline = None;
         let upstream = loop {
-            if retry_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                abort_request_state(
-                    state_session_id.as_deref(),
-                    &request_continuation,
-                    compaction_attempt,
-                );
-                return exhausted_recovery_response(&empty_buffered_completion_error());
-            }
             let response = match client
                 .post_codex_for_owner(&translated, &ctx, continuation.as_ref())
                 .await
@@ -593,14 +583,7 @@ impl CodexProvider {
             // an empty end_turn; retry with full context instead.
             let error = empty_buffered_completion_error();
             drop_live_continuation_for_retry(&mut continuation);
-            if !wait_for_recovery_retry(
-                attempt,
-                MAX_EMPTY_COMPLETION_RETRIES,
-                &mut retry_deadline,
-                None,
-                Some(&ctx),
-            )
-            .await
+            if !wait_for_codex_retry(attempt, MAX_EMPTY_COMPLETION_RETRIES, None, Some(&ctx)).await
             {
                 abort_request_state(
                     state_session_id.as_deref(),
@@ -932,45 +915,30 @@ async fn live_stream_response(
         compaction.attempt,
     );
     let mut attempt = 0_u32;
-    let mut retry_deadline = None;
     let mut continuation = Some(continuation);
 
     loop {
-        let open_stream = async {
-            match transport {
-                config::CodexTransport::Http => {
-                    client
-                        .stream_codex_http_events_for_owner(&request_body, &ctx)
-                        .await
-                }
-                config::CodexTransport::WebSocket => {
-                    client
-                        .stream_codex_websocket_events_for_owner(
-                            &request_body,
-                            &ctx,
-                            continuation.as_ref(),
-                        )
-                        .await
-                }
-                config::CodexTransport::Auto => {
-                    client
-                        .stream_codex_auto_events_for_owner(
-                            &request_body,
-                            &ctx,
-                            continuation.as_ref(),
-                            retry_deadline,
-                        )
-                        .await
-                }
+        let upstream_events = match transport {
+            config::CodexTransport::Http => {
+                client
+                    .stream_codex_http_events_for_owner(&request_body, &ctx)
+                    .await
+            }
+            config::CodexTransport::WebSocket => {
+                client
+                    .stream_codex_websocket_events_for_owner(
+                        &request_body,
+                        &ctx,
+                        continuation.as_ref(),
+                    )
+                    .await
+            }
+            config::CodexTransport::Auto => {
+                client
+                    .stream_codex_auto_events_for_owner(&request_body, &ctx, continuation.as_ref())
+                    .await
             }
         };
-        if retry_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            cleanup.abort();
-            return exhausted_recovery_response(&recovery_timeout_error());
-        }
-        // HTTP may hold headers while reasoning. Keep its configured header
-        // timeout and no-resend policy rather than cancelling a healthy request.
-        let upstream_events = open_stream.await;
         let upstream_events = match upstream_events {
             Ok(events) => events,
             Err(err) if err.origin == client::CodexErrorOrigin::Http => {
@@ -993,10 +961,9 @@ async fn live_stream_response(
                 } else {
                     err.retry_after.as_deref()
                 };
-                if !wait_for_recovery_retry(
+                if !wait_for_codex_retry(
                     attempt,
                     MAX_RETRYABLE_LIVE_STREAM_RETRIES,
-                    &mut retry_deadline,
                     retry_after,
                     Some(&ctx),
                 )
@@ -1018,7 +985,6 @@ async fn live_stream_response(
             LiveRecovery {
                 client: client.clone(),
                 attempts: attempt,
-                deadline: retry_deadline,
                 websocket: upstream_events.transport() == client::ActualTransport::WebSocket,
             },
             upstream_events,
@@ -1067,15 +1033,7 @@ async fn live_stream_response(
                 } else {
                     error.retry_after.as_deref()
                 };
-                if !wait_for_recovery_retry(
-                    attempt,
-                    max_retries,
-                    &mut retry_deadline,
-                    retry_after,
-                    Some(&ctx),
-                )
-                .await
-                {
+                if !wait_for_codex_retry(attempt, max_retries, retry_after, Some(&ctx)).await {
                     cleanup.abort();
                     return exhausted_recovery_response(&error);
                 }
@@ -1088,28 +1046,12 @@ async fn live_stream_response(
 struct LiveRecovery {
     client: Arc<CodexHttpClient>,
     attempts: u32,
-    deadline: Option<tokio::time::Instant>,
     websocket: bool,
-}
-
-// The clock starts at the first failure, not the start of a healthy generation.
-// Keep it anchored across retries, even after a replacement starts reasoning.
-pub(super) async fn wait_for_recovery_retry(
-    attempt: u32,
-    max_retries: u32,
-    deadline: &mut Option<tokio::time::Instant>,
-    retry_after: Option<&str>,
-    ctx: Option<&RequestContext>,
-) -> bool {
-    let deadline =
-        *deadline.get_or_insert_with(|| tokio::time::Instant::now() + RECOVERY_RETRY_BUDGET);
-    wait_for_codex_retry(attempt, max_retries, Some(deadline), retry_after, ctx).await
 }
 
 async fn wait_for_codex_retry(
     attempt: u32,
     max_retries: u32,
-    deadline: Option<tokio::time::Instant>,
     retry_after: Option<&str>,
     ctx: Option<&RequestContext>,
 ) -> bool {
@@ -1118,10 +1060,6 @@ async fn wait_for_codex_retry(
         Some("attempt_limit")
     } else if delay.exceeds_budget {
         Some("retry_after_exceeds_budget")
-    } else if deadline.is_some_and(|deadline| {
-        tokio::time::Instant::now() + Duration::from_millis(delay.wait_ms) >= deadline
-    }) {
-        Some("recovery_deadline")
     } else {
         None
     };
@@ -1147,37 +1085,8 @@ async fn wait_for_codex_retry(
     if stopped.is_some() {
         return false;
     }
-    await_recovery(sleep(delay.wait_ms), deadline).await.is_ok()
-        && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
-}
-
-pub(super) async fn await_recovery<T>(
-    future: impl std::future::Future<Output = T>,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<T, ()> {
-    let Some(deadline) = deadline else {
-        return Ok(future.await);
-    };
-    // timeout_at polls a ready future even at an expired deadline. Check before
-    // polling so a zero budget can never start another upstream request.
-    if tokio::time::Instant::now() >= deadline {
-        return Err(());
-    }
-    tokio::time::timeout_at(deadline, future)
-        .await
-        .map_err(|_| ())
-}
-
-fn recovery_timeout_error() -> client::CodexError {
-    client::CodexError {
-        status: 503,
-        message: "Codex connection recovery took longer than 60 seconds. Retry this turn."
-            .to_string(),
-        detail: None,
-        retry_after: None,
-        usage_limit: None,
-        origin: client::CodexErrorOrigin::WebSocket,
-    }
+    sleep(delay.wait_ms).await;
+    true
 }
 
 fn exhausted_recovery_response(error: &client::CodexError) -> Response {
@@ -1225,27 +1134,8 @@ async fn live_stream_response_once(
     // Every branch that consumes pending_chunk returns, so it is never flushed twice.
     let mut pending_chunk = Vec::new();
     let mut generation_started = false;
-    let mut start_deadline = if reconnect.websocket {
-        reconnect.deadline
-    } else {
-        None
-    };
 
-    loop {
-        let item = match await_recovery(upstream_events.recv(), start_deadline).await {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(()) => {
-                abort_request_state(
-                    state_session_id.as_deref(),
-                    &request_continuation,
-                    compaction.attempt,
-                );
-                return LiveStreamStart::Response(exhausted_recovery_response(
-                    &recovery_timeout_error(),
-                ));
-            }
-        };
+    while let Some(item) = upstream_events.recv().await {
         let payload = match item {
             Ok(payload) => payload,
             Err(err) => {
@@ -1327,9 +1217,6 @@ async fn live_stream_response_once(
                 return LiveStreamStart::Response(map_codex_failure_to_response(&message));
             }
         };
-        if codex_generation_event(&payload) {
-            start_deadline = None;
-        }
         pending_chunk.extend_from_slice(&chunk);
         if terminal
             && is_codex_success_terminal_event(&payload)
@@ -1594,14 +1481,7 @@ fn remaining_live_stream_response(
         let mut heartbeat = tokio::time::interval(LIVE_STREAM_HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await;
-        let mut start_deadline = None;
         'events: loop {
-            let receive = async {
-                match await_recovery(upstream_events.recv(), start_deadline).await {
-                    Ok(item) => item,
-                    Err(()) => Some(Err(recovery_timeout_error())),
-                }
-            };
             let item = tokio::select! {
                 biased;
                 _ = tx.closed() => {
@@ -1612,7 +1492,7 @@ fn remaining_live_stream_response(
                     );
                     return;
                 }
-                item = receive => item,
+                item = upstream_events.recv() => item,
                 _ = heartbeat.tick() => {
                     let chunk = translator.ping_chunk(ctx.traffic.as_deref());
                     if !chunk.is_empty() {
@@ -1682,12 +1562,6 @@ fn remaining_live_stream_response(
                             return;
                         }
                     };
-                    if codex_generation_event(&payload) || !translator.can_reconnect() {
-                        // A healthy replacement may reason for minutes. Release the
-                        // receive deadline now, not on the next heartbeat. The retry
-                        // budget stays anchored if this connection later fails.
-                        start_deadline = None;
-                    }
                     if !chunk.is_empty() {
                         record_live_stream_progress(&ctx, &chunk);
                         if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
@@ -1743,7 +1617,7 @@ fn remaining_live_stream_response(
                                     abort_request_state(state_session_id.as_deref(), &request_continuation, compaction.attempt);
                                     return;
                                 }
-                                ready = wait_for_recovery_retry(reconnect.attempts, MAX_RETRYABLE_LIVE_STREAM_RETRIES, &mut reconnect.deadline, err.retry_after.as_deref(), Some(&ctx)) => ready,
+                                ready = wait_for_codex_retry(reconnect.attempts, MAX_RETRYABLE_LIVE_STREAM_RETRIES, err.retry_after.as_deref(), Some(&ctx)) => ready,
                             };
                             if !can_retry {
                                 break;
@@ -1756,24 +1630,19 @@ fn remaining_live_stream_response(
                                     abort_request_state(state_session_id.as_deref(), &request_continuation, compaction.attempt);
                                     return;
                                 }
-                                result = await_recovery(reconnect.client.stream_codex_websocket_events_for_owner(&request_body, &ctx, Some(&retry_continuation)), reconnect.deadline) => result,
+                                result = reconnect.client.stream_codex_websocket_events_for_owner(&request_body, &ctx, Some(&retry_continuation)) => result,
                             };
                             match result {
-                                Ok(Ok(events)) => {
+                                Ok(events) => {
                                     upstream_events = events;
                                     upstream_sse_body.clear();
-                                    start_deadline = reconnect.deadline;
                                     continue 'events;
                                 }
-                                Ok(Err(error)) if retryable_live_start_codex_error(&error) => {
+                                Err(error) if retryable_live_start_codex_error(&error) => {
                                     err = error
                                 }
-                                Ok(Err(error)) => {
+                                Err(error) => {
                                     err = error;
-                                    break;
-                                }
-                                Err(()) => {
-                                    err = recovery_timeout_error();
                                     break;
                                 }
                             }
@@ -2799,7 +2668,6 @@ mod tests {
         LiveRecovery {
             client: authenticated_live_test_client("http://127.0.0.1:9/responses".to_string()),
             attempts: 0,
-            deadline: None,
             websocket: false,
         }
     }
@@ -2836,73 +2704,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_budget_starts_after_long_initial_thinking_and_does_not_renew() {
-        let mut deadline = None;
-        tokio::time::advance(Duration::from_secs(245)).await;
-        assert!(wait_for_recovery_retry(0, 3, &mut deadline, Some("0"), None).await);
-        let anchored = deadline.unwrap();
-        assert_eq!(
-            anchored,
-            tokio::time::Instant::now() + RECOVERY_RETRY_BUDGET
-        );
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert!(wait_for_recovery_retry(1, 3, &mut deadline, Some("0"), None).await);
-        assert_eq!(deadline, Some(anchored));
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!wait_for_recovery_retry(2, 3, &mut deadline, Some("0"), None).await);
-        assert_eq!(deadline, Some(anchored));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_budget_rejects_zero_expired_and_retry_after_before_polling() {
-        let requests = std::sync::atomic::AtomicUsize::new(0);
-        for deadline in [
-            tokio::time::Instant::now(),
-            tokio::time::Instant::now() - Duration::from_secs(1),
-        ] {
-            assert_eq!(
-                await_recovery(
-                    async {
-                        requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    },
-                    Some(deadline)
-                )
-                .await,
-                Err(())
-            );
-            assert!(!wait_for_recovery_retry(0, 3, &mut Some(deadline), Some("0"), None).await);
-        }
-        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let now = tokio::time::Instant::now();
-        assert!(
-            !wait_for_recovery_retry(
-                0,
-                3,
-                &mut Some(now + Duration::from_secs(5)),
-                Some("6"),
-                None
-            )
-            .await
-        );
-        assert!(!wait_for_recovery_retry(0, 3, &mut None, Some("31"), None).await);
-        assert!(!wait_for_recovery_retry(3, 3, &mut None, Some("0"), None).await);
-        assert_eq!(tokio::time::Instant::now(), now);
-        assert_eq!(await_recovery(async { 42 }, None).await, Ok(42));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_budget_respects_dated_retry_after_without_shortening_it() {
+    async fn recovery_respects_dated_retry_after_without_shortening_it() {
         let now = tokio::time::Instant::now();
         let future = (time::OffsetDateTime::now_utc() + time::Duration::minutes(2))
             .format(&time::format_description::well_known::Rfc2822)
             .unwrap()
             .replace("+0000", "GMT");
-        assert!(!wait_for_recovery_retry(0, 3, &mut None, Some(&future), None).await);
+        assert!(!wait_for_codex_retry(0, 3, Some(&future), None).await);
         let past = (time::OffsetDateTime::now_utc() - time::Duration::minutes(2))
             .format(&time::format_description::well_known::Rfc2822)
             .unwrap()
             .replace("+0000", "GMT");
-        assert!(wait_for_recovery_retry(0, 3, &mut None, Some(&past), None).await);
+        assert!(wait_for_codex_retry(0, 3, Some(&past), None).await);
         assert_eq!(tokio::time::Instant::now(), now);
     }
 
@@ -2945,155 +2758,6 @@ mod tests {
             assert!(!text.contains("event: message_stop"), "{text}");
             assert!(!text.contains("WebSocket connection closed"), "{text}");
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_created_event_allows_245_seconds_of_replacement_thinking() {
-        let (tx, rx, ctx, request) = empty_terminal_fixture();
-        tx.send(Ok(
-            serde_json::json!({"type":"response.created","response":{"id":"replacement"}}),
-        ))
-        .await
-        .unwrap();
-        let started = tokio::time::Instant::now();
-        let server = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(245)).await;
-            tx.send(Ok(serde_json::json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"long thinking"}))).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            tx.send(Ok(serde_json::json!({"type":"response.output_text.delta","output_index":1,"delta":"healthy answer"}))).await.unwrap();
-            tx.send(Ok(serde_json::json!({"type":"response.completed","response":{"status":"completed","usage":{}}}))).await.unwrap();
-        });
-        let mut recovery = test_live_recovery();
-        recovery.websocket = true;
-        recovery.attempts = 1;
-        recovery.deadline = Some(started + RECOVERY_RETRY_BUDGET);
-        let response = match live_stream_response_once(
-            recovery,
-            rx,
-            "long-message".to_string(),
-            "gpt-5.6-sol",
-            ctx,
-            ContinuationReservation::for_owner_turn(None, None),
-            request,
-            LiveStreamCompaction {
-                compact_boundary: false,
-                attempt: None,
-            },
-            false,
-        )
-        .await
-        {
-            LiveStreamStart::Response(response) => response,
-            LiveStreamStart::Retry { error, .. } => panic!("unexpected retry: {error}"),
-        };
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(tokio::time::Instant::now().duration_since(started) >= Duration::from_secs(245));
-        assert!(
-            text.contains("long thinking") && text.contains("healthy answer"),
-            "{text}"
-        );
-        assert!(!text.contains("event: error"), "{text}");
-        assert_eq!(text.matches("event: message_start").count(), 1, "{text}");
-        assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
-        server.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_text_and_tool_output_do_not_keep_a_receive_deadline() {
-        for tool in [false, true] {
-            let (tx, rx, ctx, request) = empty_terminal_fixture();
-            let (added, delta, done) = if tool {
-                (
-                    serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"safe-call","name":"Bash"}}),
-                    serde_json::json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"command\":\"pwd\"}"}),
-                    serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"safe-call","name":"Bash","arguments":"{\"command\":\"pwd\"}"}}),
-                )
-            } else {
-                (
-                    serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"text"}}),
-                    serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":"answer"}),
-                    serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}),
-                )
-            };
-            tx.send(Ok(added)).await.unwrap();
-            tx.send(Ok(delta)).await.unwrap();
-            let server = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                tx.send(Ok(done)).await.unwrap();
-                tx.send(Ok(serde_json::json!({"type":"response.completed","response":{"status":"completed","usage":{}}}))).await.unwrap();
-            });
-            let mut recovery = test_live_recovery();
-            recovery.websocket = true;
-            recovery.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-            let response = match live_stream_response_once(
-                recovery,
-                rx,
-                "output-message".to_string(),
-                "gpt-5.6-sol",
-                ctx,
-                ContinuationReservation::for_owner_turn(None, None),
-                request,
-                LiveStreamCompaction {
-                    compact_boundary: false,
-                    attempt: None,
-                },
-                false,
-            )
-            .await
-            {
-                LiveStreamStart::Response(response) => response,
-                LiveStreamStart::Retry { error, .. } => panic!("unexpected retry: {error}"),
-            };
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            let text = String::from_utf8(bytes.to_vec()).unwrap();
-            assert!(!text.contains("event: error"), "{text}");
-            assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
-            server.await.unwrap();
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_heartbeats_do_not_release_start_deadline() {
-        let (tx, rx, ctx, request) = empty_terminal_fixture();
-        let server = tokio::spawn(async move {
-            loop {
-                if tx
-                    .send(Ok(serde_json::json!({"type":"keepalive"})))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
-        let mut recovery = test_live_recovery();
-        recovery.websocket = true;
-        recovery.attempts = 1;
-        recovery.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-        let response = match live_stream_response_once(
-            recovery,
-            rx,
-            "heartbeat-message".to_string(),
-            "gpt-5.6-sol",
-            ctx,
-            ContinuationReservation::for_owner_turn(None, None),
-            request,
-            LiveStreamCompaction {
-                compact_boundary: false,
-                attempt: None,
-            },
-            false,
-        )
-        .await
-        {
-            LiveStreamStart::Response(response) => response,
-            LiveStreamStart::Retry { error, .. } => panic!("expired startup must stop: {error}"),
-        };
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["x-should-retry"], "false");
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3492,62 +3156,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_after_thinking_keeps_one_message_and_recovers_output() {
+    async fn reconnect_allows_slow_websocket_replacements_before_or_after_thinking() {
         use http_body_util::BodyExt as _;
         let _pool_guard = websocket::lock_codex_websocket_pool_for_tests().await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for attempt in 0..2 {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                let request = next_live_websocket_request(&mut socket).await;
-                assert!(request.get("previous_response_id").is_none());
-                if attempt == 0 {
-                    emit_live_event(&mut socket, &serde_json::json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Preparing fixture"})).await;
-                    // Simulate exactly the missing closing handshake in the report.
-                    drop(socket);
-                } else {
-                    for event in [
-                        serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"recovered"}}),
-                        serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":"Recovered answer"}),
-                        serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}),
-                        serde_json::json!({"type":"response.completed","response":{"status":"completed","usage":{}}}),
-                    ] {
-                        emit_live_event(&mut socket, &event).await;
+        for send_thinking in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for attempt in 0..2 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    let request = next_live_websocket_request(&mut socket).await;
+                    assert!(request.get("previous_response_id").is_none());
+                    if attempt == 0 {
+                        if send_thinking {
+                            emit_live_event(&mut socket, &serde_json::json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"Preparing fixture"})).await;
+                        }
+                        // Simulate exactly the missing closing handshake in the report.
+                        drop(socket);
+                    } else {
+                        // The socket accepted the replacement, but Codex is still quiet.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(70)).await;
+                        tokio::time::resume();
+                        for event in [
+                            serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"recovered"}}),
+                            serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":"Recovered answer"}),
+                            serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}),
+                            serde_json::json!({"type":"response.completed","response":{"status":"completed","usage":{}}}),
+                        ] {
+                            emit_live_event(&mut socket, &event).await;
+                        }
                     }
                 }
-            }
-        });
-        let client = authenticated_live_test_client(format!("http://{addr}/responses"));
-        let request = live_test_request("test");
-        let model = request.model.clone();
-        let response = live_stream_response(
-            client,
-            "recovery-message".into(),
-            &model,
-            live_test_context("recovery-thinking"),
-            request,
-            ContinuationReservation::for_owner_turn(None, None),
-            LiveStreamCompaction {
-                compact_boundary: false,
-                attempt: None,
-            },
-            config::CodexTransport::WebSocket,
-            false,
-        )
-        .await;
-        let bytes = tokio::time::timeout(Duration::from_secs(12), response.into_body().collect())
-            .await
-            .unwrap()
-            .unwrap()
-            .to_bytes();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert_eq!(text.matches("event: message_start").count(), 1, "{text}");
-        assert_eq!(text.matches("Recovered answer").count(), 1, "{text}");
-        assert!(!text.contains("event: error"), "{text}");
-        assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
-        server.await.unwrap();
+            });
+            let client = authenticated_live_test_client(format!("http://{addr}/responses"));
+            let request = live_test_request("test");
+            let model = request.model.clone();
+            let response = live_stream_response(
+                client,
+                "recovery-message".into(),
+                &model,
+                live_test_context("recovery-thinking"),
+                request,
+                ContinuationReservation::for_owner_turn(None, None),
+                LiveStreamCompaction {
+                    compact_boundary: false,
+                    attempt: None,
+                },
+                config::CodexTransport::Auto,
+                false,
+            )
+            .await;
+            let bytes =
+                tokio::time::timeout(Duration::from_secs(90), response.into_body().collect())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .to_bytes();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert_eq!(text.matches("event: message_start").count(), 1, "{text}");
+            assert_eq!(text.matches("Recovered answer").count(), 1, "{text}");
+            assert!(!text.contains("event: error"), "{text}");
+            assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
