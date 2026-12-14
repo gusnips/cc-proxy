@@ -498,7 +498,6 @@ struct HttpEventStreamState {
     auth_refresh_attempted: bool,
     use_responses_lite: bool,
     retries: u32,
-    retry_deadline: Option<tokio::time::Instant>,
 }
 
 impl HttpSseDecoder {
@@ -1337,27 +1336,25 @@ impl CodexHttpClient {
         let mut auth_refresh_attempted = false;
         let use_responses_lite = body.client_metadata.is_some();
         let mut retries = 0_u32;
-        let mut retry_deadline = None;
+        // Codex can reason before sending HTTP headers. Use the normal header
+        // timeout on every attempt; a shorter recovery timer cuts off valid replies.
         let (resp, response_headers, started_at) = loop {
-            let result = super::await_recovery(
-                self.start_http_event_attempt(
+            let result = self
+                .start_http_event_attempt(
                     &mut auth,
                     &body_json,
                     ctx,
                     use_responses_lite,
                     &mut auth_refresh_attempted,
-                ),
-                retry_deadline,
-            )
-            .await
-            .map_err(|()| http_recovery_timeout_error())?;
+                )
+                .await;
             match result {
                 Ok(attempt) => break attempt,
                 Err(error) if retryable_http_stream_error(&error) => {
-                    if !super::wait_for_recovery_retry(
+                    if !super::wait_for_codex_retry(
                         retries,
                         MAX_BUFFERED_TRANSPORT_RETRIES,
-                        &mut retry_deadline,
+                        None,
                         error.retry_after.as_deref(),
                         Some(ctx),
                     )
@@ -1381,7 +1378,6 @@ impl CodexHttpClient {
                 auth_refresh_attempted,
                 use_responses_lite,
                 retries,
-                retry_deadline,
             },
             ctx.clone(),
         ))
@@ -1508,7 +1504,6 @@ impl CodexHttpClient {
             mut auth_refresh_attempted,
             use_responses_lite,
             mut retries,
-            mut retry_deadline,
         } = state;
         let client = self.clone();
         let body_idle_timeout_ms = self.body_idle_timeout_ms;
@@ -1870,36 +1865,23 @@ impl CodexHttpClient {
                     let can_retry = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
-                        ready = super::wait_for_recovery_retry(retries, MAX_BUFFERED_TRANSPORT_RETRIES, &mut retry_deadline, retry_error.retry_after.as_deref(), Some(&ctx)) => ready,
+                        ready = super::wait_for_codex_retry(retries, MAX_BUFFERED_TRANSPORT_RETRIES, None, retry_error.retry_after.as_deref(), Some(&ctx)) => ready,
                     };
                     if !can_retry {
                         let _ = tx.send(Err(retry_error)).await;
                         return;
                     }
                     retries += 1;
-                    if tx.is_closed()
-                        || retry_deadline
-                            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-                    {
-                        if !tx.is_closed() {
-                            let _ = tx.send(Err(retry_error)).await;
-                        }
-                        return;
-                    }
-
                     let next_attempt = tokio::select! {
                         biased;
                         _ = tx.closed() => return,
-                        result = super::await_recovery(
-                            client.start_http_event_attempt(
-                                &mut auth,
-                                &body_json,
-                                &ctx,
-                                use_responses_lite,
-                                &mut auth_refresh_attempted,
-                            ),
-                            retry_deadline,
-                        ) => result.unwrap_or_else(|()| Err(http_recovery_timeout_error()))
+                        result = client.start_http_event_attempt(
+                            &mut auth,
+                            &body_json,
+                            &ctx,
+                            use_responses_lite,
+                            &mut auth_refresh_attempted,
+                        ) => result,
                     };
                     match next_attempt {
                         Ok((next_resp, next_response_headers, next_started_at)) => {
@@ -4640,11 +4622,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_send_retry_bounds_a_silent_replacement_connection() {
+    async fn http_send_retry_allows_slow_headers_only_for_streaming() {
         for buffered in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let (mut first, _) = listener.accept().await.unwrap();
                 read_http_request(&mut first).await;
@@ -4652,8 +4635,15 @@ mod tests {
                 let (mut replacement, _) = listener.accept().await.unwrap();
                 read_http_request(&mut replacement).await;
                 accepted_tx.send(()).unwrap();
-                std::future::pending::<()>().await;
-                drop(replacement);
+                if finish_rx.await.is_ok() {
+                    let body = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered\",\"status\":\"completed\"}}\n\n";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    replacement.write_all(head.as_bytes()).await.unwrap();
+                    replacement.write_all(body).await.unwrap();
+                }
             });
             let mut client = authenticated_http_test_client(format!("http://{addr}/responses"));
             client.header_timeout_ms = 90_000;
@@ -4667,24 +4657,38 @@ mod tests {
                             None,
                             config::CodexTransport::Http,
                         )
-                        .await
-                        .map(|_| ())
+                        .await?;
                 } else {
-                    client
+                    let mut events = client
                         .stream_codex_http_events(&buffered_test_request(), &http_test_context())
-                        .await
-                        .map(|_| ())
+                        .await?;
+                    let mut completions = 0;
+                    while let Some(event) = events.recv().await {
+                        if event?["response"]["id"] == "resp_recovered" {
+                            completions += 1;
+                        }
+                    }
+                    assert_eq!(completions, 1);
                 }
+                Ok::<_, CodexError>(())
             });
             accepted_rx.await.unwrap();
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(61)).await;
-            let error = request.await.unwrap().unwrap_err();
-            tokio::time::resume();
-            server.abort();
-            assert_eq!(error.origin, CodexErrorOrigin::Http);
-            assert_eq!(error.status, 503);
-            assert!(error.message.contains("60 seconds"), "{error:?}");
+            tokio::time::advance(Duration::from_secs(70)).await;
+            if buffered {
+                let error = request.await.unwrap().unwrap_err();
+                assert_eq!(error.status, 503);
+                assert!(error.message.contains("60 seconds"), "{error:?}");
+                drop(finish_tx);
+            } else {
+                finish_tx.send(()).unwrap();
+                tokio::time::resume();
+                request.await.unwrap().unwrap();
+            }
+            server.await.unwrap();
+            if buffered {
+                tokio::time::resume();
+            }
         }
     }
 

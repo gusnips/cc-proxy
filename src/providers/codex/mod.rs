@@ -1103,12 +1103,24 @@ pub(super) async fn wait_for_recovery_retry(
 ) -> bool {
     let deadline =
         *deadline.get_or_insert_with(|| tokio::time::Instant::now() + RECOVERY_RETRY_BUDGET);
+    wait_for_codex_retry(attempt, max_retries, Some(deadline), retry_after, ctx).await
+}
+
+async fn wait_for_codex_retry(
+    attempt: u32,
+    max_retries: u32,
+    deadline: Option<tokio::time::Instant>,
+    retry_after: Option<&str>,
+    ctx: Option<&RequestContext>,
+) -> bool {
     let delay = compute_backoff_delay(attempt, retry_after);
     let stopped = if attempt >= max_retries {
         Some("attempt_limit")
     } else if delay.exceeds_budget {
         Some("retry_after_exceeds_budget")
-    } else if tokio::time::Instant::now() + Duration::from_millis(delay.wait_ms) >= deadline {
+    } else if deadline.is_some_and(|deadline| {
+        tokio::time::Instant::now() + Duration::from_millis(delay.wait_ms) >= deadline
+    }) {
         Some("recovery_deadline")
     } else {
         None
@@ -1135,10 +1147,8 @@ pub(super) async fn wait_for_recovery_retry(
     if stopped.is_some() {
         return false;
     }
-    await_recovery(sleep(delay.wait_ms), Some(deadline))
-        .await
-        .is_ok()
-        && tokio::time::Instant::now() < deadline
+    await_recovery(sleep(delay.wait_ms), deadline).await.is_ok()
+        && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
 }
 
 pub(super) async fn await_recovery<T>(
