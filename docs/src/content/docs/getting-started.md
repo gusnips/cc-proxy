@@ -37,12 +37,14 @@ For SSH or another headless environment, use `cc-proxy login codex --device` ins
 ## 3. Turn routing on
 
 ```sh
-cc-proxy start
+cc-proxy start codex
 ```
 
-This starts the proxy in the background and sends Claude Code to it. If you
-are signed in to more than one provider, it asks which one. If you aren't
-signed in to any, it asks which one to sign in to.
+This starts the proxy in the background, sends Claude Code to Codex and opens
+the monitor. Press `q` to close the monitor. The proxy keeps running.
+
+Next time, run `cc-proxy` to use the saved route. Without a saved route, Claude
+Code keeps its original login and settings.
 
 cc-proxy writes a few lines to the `env` block of `~/.claude/settings.json`.
 That is all. There is no shell hook to install and nothing to source.

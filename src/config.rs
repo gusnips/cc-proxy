@@ -1437,7 +1437,7 @@ fn enabled_by_default() -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Route {
     pub on: bool,
-    /// The first enabled provider of the pool. Kept when routing goes off, so `start` can offer it again.
+    /// The first enabled provider of the pool. Kept when routing goes off, so `start` can reuse it.
     pub provider: Option<String>,
     /// The other enabled providers of the pool, in order.
     pub fallback: Vec<String>,

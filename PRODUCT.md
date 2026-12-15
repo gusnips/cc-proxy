@@ -6,7 +6,7 @@ Developers who use Claude Code every day and also pay for another AI coding plan
 
 ## What it does
 
-A local proxy that lets Claude Code run on those plans. It starts in the background, and `cc-proxy use <provider>` points every open Claude Code window at the provider. Success: the person keeps working in Claude Code, on the model they chose, and never edits a settings file by hand.
+A local proxy that lets Claude Code run on those plans. It runs in the background and opens its monitor when you start it from a terminal. `cc-proxy use <provider>` points every open Claude Code window at the provider. Success: the person keeps working in Claude Code, on the model they chose, and never edits a settings file by hand.
 
 ## Why this one
 

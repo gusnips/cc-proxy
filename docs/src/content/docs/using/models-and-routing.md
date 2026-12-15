@@ -48,7 +48,7 @@ Versions compare as numbers, so 6.10 is newer than 6.9. cc-proxy keeps no list o
 
 When two lines of models compete for a name, cc-proxy isn't sure. `start` and `use` then show their guesses and save nothing. A guess moves to a newer model when the provider lists one. Run `cc-proxy models choose` to fix a name for good.
 
-On a reseller, `start` and `use` ask for each name that has no model, the same way `cc-proxy models choose` does. Press Enter to skip a name. A skipped name stays empty, and the next `start` or `use` asks about it again.
+When you name a reseller in `start` or `use`, cc-proxy asks about each name that has no model, just like `cc-proxy models choose`. Starting with the saved route skips these questions. Press Enter to skip a name. A skipped name stays empty, and the next `start` or `use` asks about it again.
 
 An explicit provider model ID skips this tier lookup. On `claude` and `anthropic`, a concrete Claude ID such as `claude-opus-4-8` keeps that exact model unless you chose a tier override. Short aliases such as `opus` and `claude-opus` still use the tier mapping. Codex's `codex.model` override still applies. A name can point at a model of another provider.
 
