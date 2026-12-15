@@ -13,16 +13,16 @@ Get an API key from your [z.ai](https://z.ai) console, then either paste it
 interactively or export it:
 
 ```sh
-cc-proxy glm auth login
+cc-proxy login glm
 ```
 
 ```sh
 export CCP_GLM_API_KEY=<your z.ai API key>
-cc-proxy start
+cc-proxy start glm
 ```
 
 `CCP_GLM_API_KEY` takes precedence over `GLM_API_KEY`. A key saved with
-`glm auth login` is stored through the proxy's credential store and used when
+`cc-proxy login glm` is stored through the proxy's credential store and used when
 no environment key is set. The proxy does not implement a GLM login flow.
 
 ## Models

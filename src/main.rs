@@ -32,21 +32,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the proxy as a background service and send Claude Code through it (default)
-    #[command(alias = "serve")]
-    Start {
-        /// Provider to send Claude Code to (or `direct` to bypass the proxy). Leave it out to pick from a list
-        target: Option<String>,
-        #[arg(long)]
-        port: Option<u16>,
-        /// Only serve, in the foreground. Leaves Claude Code's settings alone
-        #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
-        no_monitor: bool,
-        /// Run in the foreground with the monitor dashboard. Quitting it switches routing off
-        #[arg(long, conflicts_with = "no_monitor", action = ArgAction::SetTrue)]
-        monitor: bool,
-    },
+    /// Start the proxy and open the monitor in your terminal (default)
+    #[command(visible_aliases = ["init", "up", "run", "serve", "launch"])]
+    Start(StartArgs),
     /// Put a provider first, set the order of several, or use `direct` to bypass the proxy
+    #[command(visible_aliases = ["switch", "route", "select"])]
     Use {
         /// A provider, or `direct` to bypass the proxy. One provider moves to the top of the pool and the rest keep their order. Several set the order requests try them, and turn the rest off. Leave it out to pick from a list
         #[arg(value_name = "PROVIDER")]
@@ -56,34 +46,43 @@ enum Commands {
         only: bool,
     },
     /// See the order requests try providers and accounts, turn them on or off, and move them
+    #[command(visible_aliases = ["routing", "routes"])]
     Pool {
         #[command(subcommand)]
         command: Option<PoolCommand>,
     },
     /// Switch routing off and stop the background proxy service
+    #[command(visible_aliases = ["down", "shutdown"])]
     Stop,
     /// Show whether the proxy is running and where Claude Code goes
+    #[command(visible_aliases = ["state", "info"])]
     Status,
     /// List every provider and where Claude Code goes, or add and remove your own
+    #[command(visible_aliases = ["providers", "backend", "backends"])]
     Provider {
         #[command(subcommand)]
         command: Option<ProviderCommand>,
     },
     /// Sign in to providers, or see who is signed in (login, device, status, logout)
+    #[command(visible_aliases = ["accounts", "account"])]
     Auth {
         #[command(subcommand)]
         command: Option<cc_proxy::provider::AuthCommand>,
     },
     /// Sign in to a provider (same as `auth login`)
+    #[command(visible_aliases = ["sign-in", "signin", "log-in"])]
     Login(cc_proxy::provider::LoginArgs),
     /// Sign out of a provider (same as `auth logout`)
+    #[command(visible_aliases = ["sign-out", "signout", "log-out"])]
     Logout(cc_proxy::provider::LogoutArgs),
     /// See or choose the model each Claude name uses, and list provider models
+    #[command(visible_aliases = ["model", "model-map"])]
     Models {
         #[command(subcommand)]
         command: Option<ModelsCommand>,
     },
     /// Show how much of your Codex, Kimi and OpenCode Go plans you have used
+    #[command(visible_aliases = ["quota", "limits"])]
     Usage {
         /// Show only this provider; leave it out to see all of them
         provider: Option<cc_proxy::usage::UsageProvider>,
@@ -92,29 +91,34 @@ enum Commands {
         json: bool,
     },
     /// Open accounts, settings and live activity. If the proxy is off, press s to start it
-    #[command(visible_aliases = ["monitor", "show"])]
+    #[command(visible_aliases = ["monitor", "show", "dashboard", "console", "ui", "tui"])]
     Open {
         #[arg(long)]
         url: Option<reqwest::Url>,
     },
     /// Restart the background proxy service
+    #[command(visible_aliases = ["reboot", "bounce"])]
     Restart {
         #[arg(long)]
         port: Option<u16>,
     },
     /// Validate the config file and ask a running service to reload it
+    #[command(visible_aliases = ["refresh", "reload-config"])]
     Reload,
     /// Manage the background proxy service (start, stop, status, restart, reload)
+    #[command(visible_aliases = ["daemon", "svc"])]
     Service {
         #[command(subcommand)]
         command: Option<ServiceCommand>,
     },
     /// View or change config.json values. With no subcommand, opens a settings screen
+    #[command(visible_aliases = ["settings", "cfg"])]
     Config {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
     /// Update the installed binary to the latest release
+    #[command(visible_aliases = ["upgrade", "self-update"])]
     Update {
         /// Only report whether an update is available
         #[arg(long)]
@@ -127,6 +131,7 @@ enum Commands {
         force: bool,
     },
     /// Print version information
+    #[command(visible_aliases = ["ver", "v"])]
     Version,
     /// Old shell functions still call this. It removes the hook and says what to do next
     #[command(hide = true, disable_help_flag = true)]
@@ -142,20 +147,24 @@ enum Commands {
 #[derive(Debug, Clone, Subcommand)]
 enum PoolCommand {
     /// Show the order requests try, with each row on or off
+    #[command(visible_aliases = ["ls", "show"])]
     List,
     /// Turn on a provider, or one of its accounts
+    #[command(visible_aliases = ["enable"])]
     On {
         provider: String,
         /// One account of the provider. Leave it out for all of them
         account: Option<String>,
     },
     /// Turn off a provider, or one of its accounts
+    #[command(visible_aliases = ["disable"])]
     Off {
         provider: String,
         /// One account of the provider. Leave it out for all of them
         account: Option<String>,
     },
     /// Move a provider or an account up or down one place
+    #[command(visible_aliases = ["shift", "reorder"])]
     Move {
         provider: String,
         /// `up` or `down`, after the account when the provider has several
@@ -164,38 +173,49 @@ enum PoolCommand {
     },
 }
 
+#[derive(Debug, Default, Clone, clap::Args)]
+struct StartArgs {
+    /// Provider to use, or `direct` to bypass the proxy. Defaults to the saved route, or direct if none is set
+    target: Option<String>,
+    #[arg(long)]
+    port: Option<u16>,
+    /// Start in the background without opening the monitor
+    #[arg(long, conflicts_with = "monitor")]
+    no_open: bool,
+    /// Only serve, in the foreground. Leaves Claude Code's settings alone
+    #[arg(long)]
+    no_monitor: bool,
+    /// Run the proxy and monitor in the foreground. Quitting stops the proxy and switches routing off
+    #[arg(long, conflicts_with = "no_monitor")]
+    monitor: bool,
+}
+
 #[derive(Debug, Clone, Subcommand)]
 enum ServiceCommand {
-    /// Start the proxy as a background service and send Claude Code through it
-    #[command(alias = "serve")]
-    Start {
-        /// Provider to send Claude Code to (or `direct` to bypass the proxy). Leave it out to pick from a list
-        target: Option<String>,
-        #[arg(long)]
-        port: Option<u16>,
-        /// Only serve, in the foreground. Leaves Claude Code's settings alone
-        #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
-        no_monitor: bool,
-        /// Run in the foreground with the monitor dashboard. Quitting it switches routing off
-        #[arg(long, conflicts_with = "no_monitor", action = ArgAction::SetTrue)]
-        monitor: bool,
-    },
+    /// Start the proxy and open the monitor in your terminal
+    #[command(visible_aliases = ["init", "up", "run", "serve", "launch"])]
+    Start(StartArgs),
     /// Switch routing off and stop the background proxy service
+    #[command(visible_aliases = ["down", "shutdown"])]
     Stop,
     /// Show whether the proxy is running and where Claude Code goes
+    #[command(visible_aliases = ["state", "info"])]
     Status,
     /// Restart the background proxy service
+    #[command(visible_aliases = ["reboot", "bounce"])]
     Restart {
         #[arg(long)]
         port: Option<u16>,
     },
     /// Validate the config file and ask a running service to reload it
+    #[command(visible_aliases = ["refresh", "reload-config"])]
     Reload,
 }
 
 #[derive(Debug, Clone, Subcommand)]
 enum ProviderCommand {
     /// Add or update a custom provider endpoint in config.json
+    #[command(visible_aliases = ["register"])]
     Add {
         /// Short name for the provider (e.g. openrouter, ollama)
         name: String,
@@ -213,22 +233,26 @@ enum ProviderCommand {
         api_key_env: Option<String>,
     },
     /// Remove a custom provider from config.json
+    #[command(visible_aliases = ["rm", "delete"])]
     Remove {
         /// Name of the custom provider to remove. Leave it out to pick from a list
         name: Option<String>,
     },
     /// List every provider, its sign-in state and where Claude Code goes
+    #[command(visible_aliases = ["ls", "show"])]
     List,
 }
 
 #[derive(Debug, Subcommand)]
 enum ModelsCommand {
     /// Show the model each Claude name (fable, opus, sonnet, haiku) uses
+    #[command(visible_aliases = ["status", "current"])]
     Show {
         /// Provider to show. Defaults to the one Claude Code goes to now
         provider: Option<String>,
     },
     /// List every model a provider serves, or every provider's models
+    #[command(visible_aliases = ["ls", "catalog"])]
     List {
         /// Provider to list models for
         provider: Option<String>,
@@ -237,11 +261,13 @@ enum ModelsCommand {
         full: bool,
     },
     /// Choose the model each Claude name uses, with search
+    #[command(visible_aliases = ["pick", "select"])]
     Choose {
         /// Provider to change. Defaults to the one Claude Code goes to now
         provider: Option<String>,
     },
     /// Set the model one Claude name uses
+    #[command(visible_aliases = ["map"])]
     Set {
         /// The Claude name: fable, opus, sonnet or haiku
         name: String,
@@ -252,6 +278,7 @@ enum ModelsCommand {
         provider: Option<String>,
     },
     /// Forget your choice for one Claude name, or for all four
+    #[command(visible_aliases = ["clear", "unset"])]
     Reset {
         /// The Claude name to forget. All four when left out
         name: Option<String>,
@@ -260,6 +287,7 @@ enum ModelsCommand {
         provider: Option<String>,
     },
     /// Fetch a provider's live model list (or `all` to refresh every provider)
+    #[command(visible_aliases = ["sync", "reload"])]
     Refresh {
         /// Provider to refresh, or `all`. Defaults to picking from a list
         provider: Option<String>,
@@ -269,11 +297,13 @@ enum ModelsCommand {
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Show one value from config.json
+    #[command(visible_aliases = ["read", "show"])]
     Get {
         /// Dotted key, e.g. port or opencode.apiKey
         key: String,
     },
     /// Write one value to config.json
+    #[command(visible_aliases = ["write"])]
     Set {
         /// Dotted key, e.g. port or codex.fullLane
         key: String,
@@ -281,8 +311,10 @@ enum ConfigCommand {
         value: String,
     },
     /// Show all known keys and their values
+    #[command(visible_aliases = ["ls", "keys"])]
     List,
     /// Open config.json in $VISUAL or $EDITOR
+    #[command(visible_aliases = ["open"])]
     Edit,
 }
 
@@ -301,12 +333,9 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    let commands = cli.command.unwrap_or(Commands::Start {
-        target: None,
-        port: None,
-        no_monitor: false,
-        monitor: false,
-    });
+    let commands = cli
+        .command
+        .unwrap_or_else(|| Commands::Start(StartArgs::default()));
 
     if heals_first(&commands) {
         route::heal();
@@ -318,17 +347,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Commands::Claude { .. } => old_claude_command(),
-        Commands::Start {
-            target,
-            port,
-            no_monitor,
-            monitor,
-        } => run_service_command(ServiceCommand::Start {
-            target,
-            port,
-            no_monitor,
-            monitor,
-        }),
+        Commands::Start(args) => run_service_command(ServiceCommand::Start(args)),
         Commands::Use { targets, only } => use_target(&targets, only),
         Commands::Pool { command } => match command.unwrap_or(PoolCommand::List) {
             PoolCommand::List => cc_proxy::pool_cli::list(),
@@ -344,34 +363,16 @@ fn run() -> Result<()> {
             let registry = Registry::new();
             tui::run_mock_monitor(config::port(), &registry)
         }
-        Commands::Open { url } => {
-            let from_flag = url.is_some();
-            let url = url.unwrap_or_else(|| {
-                format!("http://127.0.0.1:{}", config::port())
-                    .parse()
-                    .expect("local proxy URL")
-            });
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(2))
-                .build()?;
-            // A local proxy may be off: the monitor opens anyway and offers to start it.
-            // An explicit URL that doesn't answer is most likely a typo, so it fails.
-            let monitor = runtime.block_on(async {
-                if from_flag {
-                    cc_proxy::monitor::remote::RemoteMonitor::connect(client, url.clone()).await
-                } else {
-                    cc_proxy::monitor::remote::RemoteMonitor::wait_for(client, url.clone()).await
-                }
-            })?;
-            let _runtime = runtime.enter();
-            tui::run_attached_monitor(|| monitor.snapshot(), url.to_string(), !from_flag)?;
-            Ok(())
-        }
+        Commands::Open { url } => match url {
+            Some(url) => open_monitor(url, false),
+            None => {
+                let url = match daemon::status() {
+                    daemon::DaemonStatus::Running(info) => info.listen_url(),
+                    _ => daemon::client_url(&config::bind_address(), config::port()),
+                };
+                open_local_monitor(&url)
+            }
+        },
         Commands::Models { command } => {
             use cc_proxy::models_map;
             match command.unwrap_or(ModelsCommand::Show { provider: None }) {
@@ -472,6 +473,36 @@ fn run() -> Result<()> {
     }
 }
 
+fn open_local_monitor(url: &str) -> Result<()> {
+    open_monitor(url.parse()?, true).map_err(|error| {
+        error.context("Couldn't open the monitor. Run `cc-proxy open` in a terminal to try again")
+    })
+}
+
+fn open_monitor(url: reqwest::Url, local: bool) -> Result<()> {
+    use cc_proxy::monitor::remote::RemoteMonitor;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    // Let the local monitor open even if the proxy is off. Explicit URLs must answer.
+    let monitor = runtime.block_on(async {
+        if local {
+            RemoteMonitor::wait_for(client, url.clone()).await
+        } else {
+            RemoteMonitor::connect(client, url.clone()).await
+        }
+    })?;
+    let _runtime = runtime.enter();
+    tui::run_attached_monitor(|| monitor.snapshot(), url.to_string(), local)?;
+    Ok(())
+}
+
 async fn run_service(config: ServerConfig) -> Result<()> {
     let mut signals = ServiceShutdownSignals::new()?;
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
@@ -570,17 +601,18 @@ fn select_serve_mode(no_monitor: bool, monitor: bool) -> ServeMode {
 
 fn run_service_command(command: ServiceCommand) -> Result<()> {
     match command {
-        ServiceCommand::Start {
+        ServiceCommand::Start(StartArgs {
             target,
             port,
+            no_open,
             no_monitor,
             monitor,
-        } => {
+        }) => {
             if daemon::is_daemon_child() {
                 return daemon::serve_daemon_child(port);
             }
             match select_serve_mode(no_monitor, monitor) {
-                ServeMode::Daemon => start_daemon(target.as_deref(), port),
+                ServeMode::Daemon => start_daemon(target.as_deref(), port, no_open),
                 ServeMode::Plain => serve_plain(port),
                 ServeMode::Monitor => serve_with_monitor(target.as_deref(), port),
             }
@@ -597,13 +629,13 @@ fn run_service_command(command: ServiceCommand) -> Result<()> {
 fn heals_first(command: &Commands) -> bool {
     !matches!(
         command,
-        Commands::Start { .. }
+        Commands::Start(_)
             | Commands::Stop
             | Commands::Use { .. }
             | Commands::Restart { .. }
             | Commands::Service {
                 command: Some(
-                    ServiceCommand::Start { .. }
+                    ServiceCommand::Start(_)
                         | ServiceCommand::Stop
                         | ServiceCommand::Restart { .. }
                 )
@@ -727,20 +759,35 @@ fn route_lines(pick: Pick) -> Vec<String> {
     lines
 }
 
-fn start_daemon(target: Option<&str>, port: Option<u16>) -> Result<()> {
+fn set_start_route(pick: Option<Pick>, url: &str) -> Result<()> {
+    match pick {
+        Some(pick) => set_route(pick, url, route::Chain::Keep),
+        None => route::resume_saved(url).map(drop),
+    }
+}
+
+fn start_daemon(target: Option<&str>, port: Option<u16>, no_open: bool) -> Result<()> {
     route::preflight()?;
     let hook_note = remove_old_hook();
-    let pick = start_flow::pick(target)?;
+    let pick = target
+        .map(|target| start_flow::pick(Some(target)))
+        .transpose()?;
     let proxy = ensure_proxy(port)?;
-    set_route(pick, &proxy.url, route::Chain::Keep)?;
+    set_start_route(pick, &proxy.url)?;
 
     let mut lines = proxy.lines;
-    lines.extend(route_lines(pick));
+    lines.extend(pick.map_or_else(route::status_lines, route_lines));
     lines.extend(route::version_note(proxy.port));
     lines.extend(hook_note);
     lines.push("`cc-proxy open` shows traffic. `cc-proxy stop` switches routing off.".into());
     ui::print_card(Mood::Awake, &lines);
     tips::print("start");
+    if !no_open
+        && cc_proxy::prompt::is_interactive()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+    {
+        open_local_monitor(&proxy.url)?;
+    }
     Ok(())
 }
 
@@ -819,8 +866,9 @@ fn serve_with_monitor(target: Option<&str>, port: Option<u16>) -> Result<()> {
     if let Some(note) = remove_old_hook() {
         ui::print_note(Mood::Awake, &[note]);
     }
-    // Asked before the dashboard takes the screen.
-    let pick = start_flow::pick(target)?;
+    let pick = target
+        .map(|target| start_flow::pick(Some(target)))
+        .transpose()?;
     let bind_address = config::bind_address();
     let effective_port = port.unwrap_or_else(config::port);
     let registry = Registry::new();
@@ -834,12 +882,8 @@ fn serve_with_monitor(target: Option<&str>, port: Option<u16>) -> Result<()> {
     let listener = runtime.block_on(server::bind_proxy_listener(&bind_address, effective_port))?;
     let local_addr = listener.local_addr()?;
     let ip = local_addr.ip().to_string();
-    set_route(
-        pick,
-        &daemon::client_url(&ip, local_addr.port()),
-        route::Chain::Keep,
-    )?;
     let monitor_listen_url = daemon::client_url(&ip, local_addr.port());
+    set_start_route(pick, &monitor_listen_url)?;
     let server_monitor = monitor.clone();
     let server_task = runtime.spawn(async move {
         let result = server::serve_listener(listener, Some(server_monitor), async move {
@@ -1304,7 +1348,7 @@ fn print_server_banner(bind_address: &str, port: u16, registry: &Registry) {
     }
     print_models(registry, false, None);
     println!();
-    println!("This only serves. Run `cc-proxy start` to send Claude Code through a provider.");
+    println!("This only serves. Run `cc-proxy use` to choose a provider for Claude Code.");
 }
 
 #[cfg(test)]
@@ -1336,6 +1380,11 @@ mod tests {
             vec!["cc-proxy", "restart", "--port", "18766"],
             vec!["cc-proxy", "start", "--monitor"],
             vec!["cc-proxy", "start", "codex"],
+            vec!["cc-proxy", "up", "--no-open"],
+            vec!["cc-proxy", "svc", "launch", "direct", "--no-open"],
+            vec!["cc-proxy", "accounts", "sign-in", "codex"],
+            vec!["cc-proxy", "routing", "enable", "codex"],
+            vec!["cc-proxy", "settings", "read", "port"],
             vec!["cc-proxy", "start", "codex", "--monitor"],
             vec!["cc-proxy", "start", "--no-monitor"],
             vec!["cc-proxy", "serve", "--no-monitor"],
@@ -1433,7 +1482,15 @@ mod tests {
 
     #[test]
     fn open_is_the_command_and_monitor_and_show_work_as_its_names() {
-        for name in ["open", "monitor", "show"] {
+        for name in [
+            "open",
+            "monitor",
+            "show",
+            "dashboard",
+            "console",
+            "ui",
+            "tui",
+        ] {
             let cli = Cli::try_parse_from(["cc-proxy", name]).unwrap();
             assert!(
                 matches!(cli.command, Some(Commands::Open { url: None })),

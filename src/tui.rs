@@ -735,7 +735,7 @@ fn run_account_action(
         ) {
             start_saving(app, action);
         } else {
-            let result = action.run();
+            let result = action.run(&app.listen_url);
             finish_account_action(app, &action, result);
         }
         return Ok(());
@@ -754,7 +754,7 @@ fn run_account_action(
         );
     })?;
     pause_for_questions()?;
-    let result = action.run();
+    let result = action.run(&app.listen_url);
     // Always restore the monitor, including a cancelled sign-in.
     resume_after_questions(terminal)?;
     finish_account_action(app, &action, result);
@@ -807,8 +807,9 @@ fn start_saving(app: &mut MonitorApp, action: controls::Action) {
     }
     app.providers.show_saving();
     let (send, receive) = mpsc::channel();
+    let listen_url = app.listen_url.clone();
     std::thread::spawn(move || {
-        let result = action.run();
+        let result = action.run(&listen_url);
         let _ = send.send((action, result));
     });
     app.saving = Some(receive);

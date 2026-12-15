@@ -3,7 +3,10 @@ title: Command reference
 description: Canonical cc-proxy command syntax for starting Claude Code, serving, monitoring, listing models, version output, provider authentication, and OpenCode Go usage.
 ---
 
-Running `cc-proxy` without a subcommand is equivalent to `cc-proxy start`.
+Run `cc-proxy` with no arguments to start. `init`, `up`, `run`, `serve` and `launch`
+all work in place of `start`. `open`, `monitor`, `dashboard` and `console` all
+open the same monitor. Run `cc-proxy --help` for all top-level names, or
+`cc-proxy auth --help` for the names in a group.
 
 In a terminal, commands print in color next to a small face that shows how
 the proxy is: awake when it runs, asleep when it's stopped, unsure when
@@ -24,24 +27,25 @@ Each prints `cc-proxy <version>`.
 ## `start`
 
 ```sh
-cc-proxy start [provider|direct] [--port <PORT>] [--no-monitor | --monitor]
+cc-proxy start [provider|direct] [--port <PORT>] [--no-open | --no-monitor | --monitor]
 ```
 
-Starts the proxy as a background service and turns routing on, unless you pick `direct`. It exits once the proxy answers health checks, printing its pid and listening address.
+Starts or reuses the background proxy. In a terminal it opens the monitor. Press
+`q` to close the monitor without stopping the proxy. With piped input or output,
+it prints the result and exits instead.
 
-1. It removes the shell hook that older versions added, if it finds one.
-2. It picks the provider. With one provider signed in, it uses that one. With several, it asks, and the last choice is the default. "Claude Code login, no proxy (direct)" is always on the list. With none signed in, it asks which one to sign in to.
-3. It asks which model a Claude name should use, only for names it can't match with confidence. Answers are saved. See [Claude names](/using/models-and-routing/#claude-names).
-4. It starts the service, or reuses one that already answers on the port, such as a Homebrew service.
-5. It writes the `env` block in Claude Code's `settings.json` and sets `route.on` in `config.json`. Open Claude Code windows follow within a few seconds.
+Without a provider argument, `start` uses your saved route without changing the
+pool order or asking questions. If no saved provider is ready to use, it starts
+in `direct`: Claude Code keeps its original settings and login. Name a provider
+to put it first, or pass `direct` to bypass the proxy. When you name a provider,
+`start` may ask you to sign in or [choose its models](/using/models-and-routing/#claude-names).
 
-A second `start` reports the running pid instead of starting another copy. The service is tracked in a pidfile under the state directory; `status`, `stop`, `restart`, and `reload` all resolve through it.
-
-| Option          | Behavior                                                                                                                                                      |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--port <PORT>` | Overrides `PORT`, `config.json`, and the default for this invocation.                                                                                         |
-| `--no-monitor`  | Runs in the foreground with plain output. It only serves: it never touches `settings.json`. Homebrew and systemd run this, so a reboot never routes anything. |
-| `--monitor`     | Runs in the foreground with the monitor dashboard attached. Routing lasts as long as the dashboard does and switches off when you quit it.                    |
+| Option          | Behavior                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------ |
+| `--port <PORT>` | Overrides the configured port.                                                                   |
+| `--no-open`     | Starts the background service without opening the monitor.                                       |
+| `--no-monitor`  | Serves in the foreground without changing Claude Code's settings. Homebrew and systemd use this. |
+| `--monitor`     | Runs the proxy and monitor in the foreground. Quitting stops the proxy and turns routing off.     |
 
 The bind address comes from `CCP_BIND_ADDRESS` or `bindAddress`.
 
@@ -70,7 +74,7 @@ cc-proxy use codex antigravity
 
 Requests start with Codex. When every Codex account is waiting on a limit, a request goes to Antigravity. A chat that already started stays on the account it started on, so the provider's cache keeps working. Only new chats go back to Codex once it frees up. Moving on from a limit needs `auth.autoRotate` on. `cc-proxy use codex --only` turns every other provider off.
 
-With no argument, `use` asks the same question as `start`. If the provider isn't signed in, it asks `Sign in now? [y/N]` and runs that provider's sign-in. The default is no, so a script never opens a browser. For GLM and OpenCode Go, sign-in reads an API key.
+Run `cc-proxy use` without a provider to choose one from a list. If the provider isn't signed in, it asks `Sign in now? [y/N]` and runs that provider's sign-in. The default is no, so a script never opens a browser. For GLM and OpenCode Go, sign-in reads an API key.
 
 The switch applies on the next request in every open window. Nothing restarts.
 

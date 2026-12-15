@@ -1,5 +1,6 @@
 """Check monitor controls: python3 -I tests/monitor_cli_pty.py target/debug/cc-proxy.
 
+For only the startup checks, pass --startup-only after the binary path.
 Uses fake API-key accounts and a separate local proxy. No provider is contacted.
 """
 
@@ -131,8 +132,26 @@ with tempfile.TemporaryDirectory(prefix="ccp-monitor-") as tmp:
         except OSError:
             return False
 
-    # A monitor opened while the proxy is off says so, and `s` starts it.
     saved_config = file.read_text()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        configured_port = probe.getsockname()[1]
+    try:
+        # The startup alias opens a local monitor on the port it actually started.
+        started = Monitor(dict(env, PORT=str(configured_port)), "init", "--port", str(port), width=80, height=24)
+        try:
+            started.text("Ready for requests")
+            assert "Where should Claude Code go?" not in started.output.decode(errors="replace")
+        finally:
+            started.close()
+        assert alive(), "Closing the startup monitor stopped the proxy"
+        settings = json.loads((root / "claude/settings.json").read_text())
+        assert settings["env"]["ANTHROPIC_BASE_URL"].rstrip("/") == url
+    finally:
+        subprocess.run([binary, "stop"], env=env, check=True, capture_output=True)
+    file.write_text(saved_config)
+
+    # A monitor opened while the proxy is off says so, and `s` starts it.
     off = Monitor(env, "open")
     try:
         off.text("Proxy off. Press s to start it")
@@ -149,6 +168,10 @@ with tempfile.TemporaryDirectory(prefix="ccp-monitor-") as tmp:
     subprocess.run([binary, "stop"], env=env, check=True, capture_output=True)
     wait_for(lambda: not alive(), "The proxy did not stop")
     file.write_text(saved_config)
+
+    if sys.argv[2:] == ["--startup-only"]:
+        print("PASS: init opens the monitor on --port, q detaches and s starts a stopped proxy")
+        sys.exit(0)
 
     with (root / "server.log").open("wb") as log:
         server = subprocess.Popen([binary, "start", "--no-monitor"], env=env, stdout=log, stderr=log)

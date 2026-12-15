@@ -6,7 +6,7 @@ use crate::{
     accounts::{Account, Accounts},
     auth_cli, config, daemon, pool,
     registry::Registry,
-    route, start_flow, ui,
+    route, ui,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,40 +71,30 @@ pub(super) enum Action {
 }
 
 impl Action {
-    /// Whether the action may ask a question or open a browser. Only these hand
-    /// the screen over; the rest run behind the monitor and answer on its footer.
+    /// Whether the action hands off the terminal for startup progress or sign-in.
     pub fn needs_terminal(&self) -> bool {
         matches!(self, Self::StartProxy | Self::SignIn { .. })
     }
 
-    pub fn run(&self) -> Result<String> {
+    pub fn run(&self, listen_url: &str) -> Result<String> {
         match self {
             Self::StartProxy => {
                 route::preflight()?;
-                // The saved provider needs no question. Without one, `start` asks.
-                let pick = start_flow::pick(config::route().provider.as_deref())?;
                 let label = format!("starting cc-proxy on port {}", config::port());
                 let info = match ui::waiting(&label, || daemon::serve_background(None))? {
                     daemon::ServeOutcome::AlreadyRunning(info)
                     | daemon::ServeOutcome::Started(info) => info,
                 };
-                match pick {
-                    start_flow::Pick::Provider(provider) => {
-                        route::activate(provider, &info.listen_url(), route::Chain::Keep)?;
-                        Ok(format!(
-                            "The proxy is on. Claude Code uses {} through it. Open windows follow within a few seconds.",
-                            ui::provider_name(provider)
-                        ))
-                    }
-                    start_flow::Pick::Direct => Ok(
-                        "The proxy is on. Claude Code still uses its original settings and login."
-                            .into(),
-                    ),
+                Ok(if route::resume_saved(&info.listen_url())? {
+                    "The proxy is on. Claude Code uses your saved routing. Open windows follow within a few seconds."
+                } else {
+                    "The proxy is on. Claude Code still uses its original settings and login. Set up routing on the Accounts tab."
                 }
+                .into())
             }
             Self::EnableRouting => {
                 route::preflight()?;
-                route::resume(&daemon::client_url(&config::bind_address(), config::port()))?;
+                route::resume(listen_url)?;
                 Ok("Saved. Claude Code goes through the proxy again. Open windows follow within a few seconds.".into())
             }
             Self::DisableRouting => {

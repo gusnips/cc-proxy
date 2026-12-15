@@ -47,10 +47,6 @@ impl Sandbox {
         cmd
     }
 
-    fn start_args(&self) -> [String; 3] {
-        ["start".into(), "--port".into(), self.port.to_string()]
-    }
-
     fn config_dir(&self) -> PathBuf {
         self.temp.path().join("config")
     }
@@ -202,22 +198,29 @@ fn reload_rejects_invalid_config() {
 }
 
 #[test]
-fn start_status_and_stop_round_trip() {
+fn bare_command_starts_direct_even_with_an_unselected_login() {
     let sandbox = Sandbox::new();
     sandbox.sign_in("codex");
+    let settings = r#"{"theme":"dark"}"#;
+    sandbox.write_settings(settings);
 
     sandbox
         .cmd()
-        .args(sandbox.start_args())
         .assert()
         .success()
-        .stdout(contains("started"));
+        .stdout(contains("started"))
+        .stdout(contains("Claude Code uses its original settings and login"));
     sandbox.wait_for_status(true);
+    assert!(sandbox.route().is_null());
+    assert_eq!(
+        std::fs::read_to_string(sandbox.settings_path()).unwrap(),
+        settings
+    );
 
-    // A second start refuses to double-start.
+    // A second start reuses the running proxy.
     sandbox
         .cmd()
-        .args(sandbox.start_args())
+        .arg("init")
         .assert()
         .success()
         .stdout(contains("already running"));
@@ -235,7 +238,7 @@ fn start_status_and_stop_round_trip() {
 fn restart_and_reload_keep_serving_and_name_the_provider() {
     let sandbox = Sandbox::new();
     sandbox.sign_in("codex");
-    sandbox.cmd().args(sandbox.start_args()).assert().success();
+    sandbox.cmd().args(["start", "codex"]).assert().success();
     sandbox.wait_for_status(true);
 
     sandbox
@@ -265,7 +268,7 @@ fn start_routes_claude_code_through_settings_and_stop_switches_it_off() {
 
     sandbox
         .cmd()
-        .args(sandbox.start_args())
+        .args(["start", "codex"])
         .assert()
         .success()
         .stdout(contains("Claude Code goes to Codex"));
@@ -317,11 +320,9 @@ fn use_switches_provider_and_direct_without_restarting_the_proxy() {
     sandbox.sign_in("codex");
     sandbox.sign_in("kimi");
 
-    // Two providers are signed in, so `start` asks. Enter takes the first.
     sandbox
         .cmd()
-        .args(sandbox.start_args())
-        .write_stdin("\n")
+        .args(["start", "codex"])
         .assert()
         .success()
         .stdout(contains("Claude Code goes to Codex"));
@@ -350,15 +351,22 @@ fn use_switches_provider_and_direct_without_restarting_the_proxy() {
             "Claude Code uses its original settings and login, without the proxy",
         ));
     sandbox.assert_routed_to_anthropic();
-    // Routing is off, and the pool is kept for the next `use`.
+    // Routing is off, and the pool is kept for the next `start`.
     assert_eq!(sandbox.route()["on"], false);
     assert_eq!(
         sandbox.pool(),
         [("kimi".to_string(), true), ("codex".to_string(), true)]
     );
 
-    // The proxy ran through all of it, and picks the last provider up again.
-    sandbox.cmd().args(["use", "codex"]).assert().success();
+    // The proxy ran through all of it. Start restores the pool without asking.
+    let saved_pool = sandbox.pool();
+    sandbox
+        .cmd()
+        .arg("start")
+        .assert()
+        .success()
+        .stdout(contains("Claude Code goes to Kimi"));
+    assert_eq!(sandbox.pool(), saved_pool);
     sandbox.assert_routed_to_proxy();
     assert_eq!(sandbox.pid(), pid);
 }
@@ -756,7 +764,7 @@ fn use_refuses_a_provider_it_cannot_route_to() {
 fn a_killed_proxy_is_healed_by_the_next_command() {
     let sandbox = Sandbox::new();
     sandbox.sign_in("codex");
-    sandbox.cmd().args(sandbox.start_args()).assert().success();
+    sandbox.cmd().args(["start", "codex"]).assert().success();
     sandbox.wait_for_status(true);
     sandbox.assert_routed_to_proxy();
 
@@ -827,7 +835,7 @@ fn a_settings_file_that_is_not_json_stops_start_before_anything_runs() {
 
     sandbox
         .cmd()
-        .args(sandbox.start_args())
+        .args(["start", "codex"])
         .assert()
         .failure()
         .stderr(contains("isn't valid JSON"))

@@ -21,13 +21,13 @@ pub enum Pick {
     Direct,
 }
 
-/// `asked` is what the user typed after `cc-proxy use`: a provider or `direct`.
-/// Without it, `start` works the answer out and asks only when it has to.
+/// `asked` is a provider or `direct`. Only `use` calls this without a target
+/// to open the provider picker.
 pub fn pick(asked: Option<&str>) -> Result<Pick> {
     let registry = Registry::new();
     let pick = match asked {
         Some(asked) => pick_named(&registry, asked)?,
-        None => pick_for_start(&registry)?,
+        None => pick_from_list(&registry)?,
     };
     if let Pick::Provider(provider) = pick {
         settle_tiers(&registry, provider)?;
@@ -115,7 +115,7 @@ fn pick_named(registry: &Registry, asked: &str) -> Result<Pick> {
     Ok(Pick::Provider(provider))
 }
 
-fn pick_for_start(registry: &Registry) -> Result<Pick> {
+fn pick_from_list(registry: &Registry) -> Result<Pick> {
     let providers = routable_providers(registry);
     let signed_in: Vec<&'static str> = providers
         .iter()

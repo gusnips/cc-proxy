@@ -38,8 +38,10 @@ pub struct LogoutArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum AuthCommand {
     /// Sign in to a provider
+    #[command(visible_aliases = ["sign-in", "signin", "log-in"])]
     Login(LoginArgs),
     /// Save one more account for a provider
+    #[command(visible_aliases = ["add-account"])]
     Add {
         /// Provider to add an account to. Leave it out to pick from a list
         provider: Option<String>,
@@ -51,6 +53,7 @@ pub enum AuthCommand {
         device: bool,
     },
     /// Choose which saved account a provider uses
+    #[command(visible_aliases = ["switch", "select"])]
     Use {
         /// Provider to switch. Leave it out to pick from a list
         provider: Option<String>,
@@ -58,6 +61,7 @@ pub enum AuthCommand {
         account: Option<String>,
     },
     /// Give a saved account or API key a new name
+    #[command(visible_aliases = ["mv"])]
     Rename {
         /// Provider whose account to rename. Leave it out to pick from a list
         provider: Option<String>,
@@ -67,16 +71,19 @@ pub enum AuthCommand {
         new_name: Option<String>,
     },
     /// Sign in using a device code
+    #[command(visible_aliases = ["device-code"])]
     Device {
         /// Provider to sign in to. Leave it out to pick from a list
         provider: Option<String>,
     },
     /// Show the current authentication status
+    #[command(visible_aliases = ["whoami", "list", "ls"])]
     Status {
         /// Provider to check. Leave it out to see all of them
         provider: Option<String>,
     },
     /// Delete stored authentication credentials
+    #[command(visible_aliases = ["sign-out", "signout", "log-out"])]
     Logout(LogoutArgs),
 }
 

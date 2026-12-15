@@ -113,6 +113,20 @@ pub fn resume(base_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Start with the saved pool, without choosing or promoting a provider.
+/// Returns false when there is no saved provider account to use.
+pub fn resume_saved(base_url: &str) -> Result<bool> {
+    let route = config::route();
+    if (route.provider.is_none() && route.fallback.is_empty())
+        || pool::active(&route, &Registry::new()).is_empty()
+    {
+        deactivate()?;
+        return Ok(false);
+    }
+    resume(base_url)?;
+    Ok(true)
+}
+
 /// The provider that answers new chats now: the first enabled row that is not
 /// waiting on a limit (when auto-rotate is on), else the first enabled row.
 pub fn active_target(route: &config::Route) -> Option<&str> {
@@ -311,7 +325,7 @@ pub fn status_lines() -> Vec<String> {
         )),
         (None, None) => lines.push(
             "Claude Code uses its original settings and login, without the proxy. \
-             `cc-proxy start` routes it through a provider."
+             `cc-proxy use` lets you choose a provider."
                 .into(),
         ),
     }

@@ -17,7 +17,7 @@ use tempfile::TempDir;
 fn version_aliases_print_expected_version() -> Result<(), Box<dyn std::error::Error>> {
     let expected = format!("cc-proxy {}", env!("CARGO_PKG_VERSION"));
 
-    for arg in ["--version", "-v", "version"] {
+    for arg in ["--version", "-v", "version", "ver", "v"] {
         let mut cmd = Command::cargo_bin("cc-proxy")?;
         cmd.arg(arg)
             .assert()
@@ -53,7 +53,7 @@ fn help_describes_visible_commands_and_hides_demo() -> Result<(), Box<dyn std::e
     let stdout = String::from_utf8(output.stdout)?;
     for description in [
         "Print version information",
-        "Start the proxy as a background service and send Claude Code through it",
+        "Start the proxy and open the monitor in your terminal",
         "Put a provider first, set the order of several, or use `direct` to bypass the proxy",
         "See the order requests try providers and accounts, turn them on or off, and move them",
         "Switch routing off and stop the background proxy service",

@@ -41,18 +41,17 @@ cc-proxy login codex
 Start the proxy and send Claude Code through it:
 
 ```sh
-cc-proxy start
-cc-proxy status
+cc-proxy start codex
 ```
 
-`start` runs the proxy in the background and turns routing on. If you are
-signed in to more than one provider, it asks which one Claude Code should
-use. If you aren't signed in to any, it asks which one to sign in to.
+Next time, just run `cc-proxy`. It starts the proxy in the background, uses
+your saved route and opens the monitor. If you haven't set a route, Claude
+Code keeps its original login and stays off the proxy (`direct`).
 
-Open `cc-proxy open` from any terminal. Accounts opens first: use the arrows
-and Enter to choose a provider or saved login. Press `2` for live activity.
-If the proxy is off, the monitor still opens: press `s` to start it. Closing the monitor leaves the proxy running. `cc-proxy restart` restarts it;
-`cc-proxy reload` asks it to read config changes.
+Press `2` for live activity or `q` to close the monitor without stopping the
+proxy. Run `cc-proxy open` (or `cc-proxy dashboard`) to reopen it. Use
+`cc-proxy start --no-open` to start without opening the monitor. Run
+`cc-proxy --help` to see the other command names.
 
 Sign in to the other providers the same way (`kimi`, `grok`, `cursor`,
 `glm`, `opencode`, `copilot`, `antigravity`), then check state and usage:
