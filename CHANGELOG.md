@@ -3,6 +3,12 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.23 (2026-12-15)
+
+- Run `cc-proxy` with no arguments to start the proxy and open the monitor. It uses your saved route without asking. If no route is set, Claude Code keeps its original login and stays off the proxy (`direct`).
+- Press `q` to close the monitor without stopping the proxy. Use `cc-proxy start --no-open` to start without the monitor.
+- Commands have more names. Try `cc-proxy init` to start or `cc-proxy dashboard` to open the monitor. `cc-proxy --help` lists the aliases.
+
 ## v0.4.22 (2026-12-14)
 
 - Codex retries now use the normal timeout for each connection, over WebSocket and HTTP, with or without streaming. The proxy no longer cuts recovery off after 60 seconds. It still limits retries and won't replay partial replies.
