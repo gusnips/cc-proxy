@@ -93,6 +93,8 @@ Normal messages, token counting, reviews routed to another provider, and OpenAI-
 
 The default is `auto`: WebSocket first, with HTTP fallback if connection setup fails before a request is sent. This includes a rejected WebSocket upgrade; that rejection alone doesn't mean your login expired. Set `CCP_CODEX_TRANSPORT=websocket` or `http` to use only that transport.
 
+For Claude Code messages, the HTTP path uses HTTP/1.1 to avoid HTTP/2 stream resets. If the connection drops before any reply reaches Claude Code, cc-proxy retries up to three times. It does not restart a reply that has already started.
+
 On the HTTP transport, the proxy waits five minutes for the response headers before failing the request. Codex withholds the response head until the model produces its first output, so a large request to a high-effort model can hold it for minutes. `CCP_CODEX_HEADER_TIMEOUT_MS` or `codex.headerTimeoutMs` changes that bound.
 
 ### Connection pacing
