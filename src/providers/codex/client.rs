@@ -728,6 +728,15 @@ impl ProxyEnvironment {
     }
 }
 
+fn codex_http_builder() -> reqwest::ClientBuilder {
+    // A peer resetting HTTP/2 streams with PROTOCOL_ERROR can leave the shared
+    // connection up. Retrying uses that same connection and gets another reset.
+    // Use HTTP/1.1 for translated Codex requests, including WebSocket fallback.
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(15))
+}
+
 fn native_http_client(proxy_environment: &ProxyEnvironment) -> reqwest::Client {
     proxy_environment
         .apply(
@@ -907,7 +916,7 @@ impl CodexHttpClient {
         let proxy_environment = ProxyEnvironment::from_env();
         Self {
             client: proxy_environment
-                .apply(reqwest::Client::builder().connect_timeout(Duration::from_secs(15)))
+                .apply(codex_http_builder())
                 .build()
                 .expect("failed to create HTTP client"),
             native_client: native_http_client(&proxy_environment),
@@ -3669,7 +3678,7 @@ mod tests {
 
     fn http_test_client(base_url: String, body_idle_timeout_ms: u64) -> CodexHttpClient {
         CodexHttpClient::new_for_test(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            codex_http_builder().no_proxy().build().unwrap(),
             base_url,
             100,
             body_idle_timeout_ms,

@@ -5,6 +5,7 @@ description: Release notes for cc-proxy.
 
 ## v0.4.23 (2026-12-15)
 
+- Codex requests from Claude Code now use HTTP/1.1 when they take the HTTP path. This avoids the HTTP/2 stream resets that made retries fail and ended turns with a 502. The proxy still retries connection drops before output and does not replay a partial reply.
 - Run `cc-proxy` with no arguments to start the proxy and open the monitor. It uses your saved route without asking. If no route is set, Claude Code keeps its original login and stays off the proxy (`direct`).
 - Press `q` to close the monitor without stopping the proxy. Use `cc-proxy start --no-open` to start without the monitor.
 - Commands have more names. Try `cc-proxy init` to start or `cc-proxy dashboard` to open the monitor. `cc-proxy --help` lists the aliases.
