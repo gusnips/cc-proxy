@@ -1534,7 +1534,7 @@ fn status_color(value: &str) -> Color {
         "compacting" => PURPLE,
         "failed" => RED,
         "upstream" => BLUE,
-        "selected" | "started" | "paused" | "waiting" => YELLOW,
+        "selected" | "started" | "paused" | "waiting" | "retrying" => YELLOW,
         _ => DIM_WHITE,
     }
 }
@@ -1992,9 +1992,9 @@ fn render_active_with_pause(
             crate::monitor::RequestStatus::Compacting => {
                 format!("{}{}", spinner(tick), request.status.label())
             }
-            crate::monitor::RequestStatus::Paused | crate::monitor::RequestStatus::Waiting => {
-                request.status.label().to_string()
-            }
+            crate::monitor::RequestStatus::Paused
+            | crate::monitor::RequestStatus::Waiting
+            | crate::monitor::RequestStatus::Retrying => request.status.label().to_string(),
             _ => format!("{} {}", spinner(tick), request.status.label()),
         };
         let cells = columns

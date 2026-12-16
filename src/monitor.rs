@@ -52,6 +52,7 @@ pub enum RequestStatus {
     ProviderSelected,
     Paused,
     Waiting,
+    Retrying,
     Compacting,
     Upstream,
     Streaming,
@@ -66,6 +67,7 @@ impl RequestStatus {
             Self::ProviderSelected => "selected",
             Self::Paused => "paused",
             Self::Waiting => "waiting",
+            Self::Retrying => "retrying",
             Self::Compacting => "compacting",
             Self::Upstream => "upstream",
             Self::Streaming => "streaming",
@@ -115,6 +117,9 @@ pub enum MonitorEvent {
     RequestHeld {
         request_id: String,
         wait_until_ms: Option<u64>,
+    },
+    RequestReconnecting {
+        request_id: String,
     },
     RequestReleased {
         request_id: String,
@@ -362,6 +367,7 @@ impl Default for SessionUsage {
 #[derive(Debug, Clone)]
 pub struct MonitorHandle {
     store: Arc<Mutex<MonitorStore>>,
+    request_held: Arc<tokio::sync::Notify>,
 }
 
 impl Default for MonitorHandle {
@@ -384,12 +390,20 @@ impl MonitorHandle {
                 session_output_buckets: HashMap::new(),
                 recent_limit,
             })),
+            request_held: Default::default(),
         }
     }
 
     pub fn publish(&self, event: MonitorEvent) {
         if let Ok(mut store) = self.store.lock() {
+            let wakes_stream = matches!(
+                event,
+                MonitorEvent::RequestHeld { .. } | MonitorEvent::RequestReconnecting { .. }
+            );
             store.apply(event);
+            if wakes_stream {
+                self.request_held.notify_waiters();
+            }
         }
     }
 
@@ -493,19 +507,35 @@ impl MonitorHandle {
         });
     }
 
+    pub fn request_reconnecting(&self, request_id: impl Into<String>) {
+        self.publish(MonitorEvent::RequestReconnecting {
+            request_id: request_id.into(),
+        });
+    }
+
+    pub(crate) async fn wait_until_held(&self, request_id: &str, include_retrying: bool) {
+        loop {
+            let held = self.request_held.notified();
+            if self.is_held(request_id, include_retrying) {
+                return;
+            }
+            held.await;
+        }
+    }
+
     pub fn request_released(&self, request_id: impl Into<String>) {
         self.publish(MonitorEvent::RequestReleased {
             request_id: request_id.into(),
         });
     }
 
-    pub fn is_held(&self, request_id: &str) -> bool {
+    fn is_held(&self, request_id: &str, include_retrying: bool) -> bool {
         self.store.lock().is_ok_and(|store| {
             store.active.get(request_id).is_some_and(|active| {
                 matches!(
                     active.status,
                     RequestStatus::Paused | RequestStatus::Waiting
-                )
+                ) || (include_retrying && active.status == RequestStatus::Retrying)
             })
         })
     }
@@ -649,6 +679,7 @@ impl MonitorEvent {
             | Self::ProviderSwitched { request_id, .. }
             | Self::ModelResolved { request_id, .. }
             | Self::RequestHeld { request_id, .. }
+            | Self::RequestReconnecting { request_id, .. }
             | Self::RequestReleased { request_id, .. }
             | Self::CompactionStarted { request_id, .. }
             | Self::UpstreamStarted { request_id, .. }
@@ -799,12 +830,18 @@ impl MonitorStore {
                     active.wait_until_ms = wait_until_ms;
                 }
             }
+            MonitorEvent::RequestReconnecting { request_id } => {
+                if let Some(active) = self.active.get_mut(&request_id) {
+                    active.status = RequestStatus::Retrying;
+                    active.wait_until_ms = None;
+                }
+            }
             MonitorEvent::RequestReleased { request_id } => {
                 if let Some(active) = self.active.get_mut(&request_id) {
                     active.wait_until_ms = None;
                     if matches!(
                         active.status,
-                        RequestStatus::Paused | RequestStatus::Waiting
+                        RequestStatus::Paused | RequestStatus::Waiting | RequestStatus::Retrying
                     ) {
                         active.status = if active.provider.is_some() {
                             RequestStatus::ProviderSelected

@@ -1999,11 +1999,25 @@ async fn await_held_stream_with(
     if let Ok(response) = tokio::time::timeout(threshold, &mut call).await {
         return response;
     }
-    // Only open a keep-alive stream while the request is held in the proxy
-    // (paused or waiting on an account reset), never during an upstream call.
-    if !monitor.is_some_and(|monitor| monitor.is_held(req_id)) {
+    // A request can enter a hold after the threshold, such as after a failed
+    // connection attempt. Don't commit SSE headers until the hold starts.
+    let Some(monitor) = monitor else {
         return call.await;
+    };
+    let reconnect_grace = async {
+        // Preserve real HTTP status and quota headers for short reconnects.
+        // Two thresholds still leave room before the client's 120s socket timer.
+        tokio::time::sleep(threshold).await;
+        monitor.wait_until_held(req_id, true).await;
+    };
+    tokio::select! {
+        biased;
+        response = &mut call => return response,
+        () = monitor.wait_until_held(req_id, false) => {},
+        () = reconnect_grace => {},
     }
+    let outcome = NativeResponseOutcome::default();
+    let stream_outcome = outcome.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(16);
     tokio::spawn(async move {
         if tx
@@ -2046,12 +2060,26 @@ async fn await_held_stream_with(
                                 return;
                             }
                         }
-                        Some(Err(_)) | None => break,
+                        Some(Err(error)) => {
+                            stream_outcome.fail(error.to_string());
+                            return;
+                        }
+                        None => break,
                     },
                 }
             }
-        } else if let Ok(bytes) = axum::body::to_bytes(response.into_body(), 64 * 1024).await {
-            let payload = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
+        } else {
+            let retry_in = response
+                .headers()
+                .get("anthropic-ratelimit-unified-reset")
+                .and_then(|header| header.to_str().ok()?.parse::<u64>().ok())
+                .and_then(|seconds| seconds.checked_mul(1000))
+                .and_then(|until| until.checked_sub(crate::rotation::now_ms()));
+            let Ok(bytes) = axum::body::to_bytes(response.into_body(), 64 * 1024).await else {
+                stream_outcome.fail("Could not read the response after waiting".into());
+                return;
+            };
+            let mut payload = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
                 json!({
                     "type": "error",
                     "error": {
@@ -2060,6 +2088,20 @@ async fn await_held_stream_with(
                     }
                 })
             });
+            if let Some(ms) = retry_in
+                && let Some(message) = payload.pointer_mut("/error/message")
+                && let Some(text) = message.as_str()
+            {
+                let left = crate::ui::duration(std::time::Duration::from_millis(ms));
+                *message = json!(format!("{text} Try again in {left}."));
+            }
+            stream_outcome.fail(
+                payload
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Request failed while waiting")
+                    .to_string(),
+            );
             let event = format!("event: error\ndata: {payload}\n\n");
             let _ = tx.send(bytes::Bytes::from(event)).await;
         }
@@ -2070,6 +2112,7 @@ async fn await_held_stream_with(
     });
     (
         StatusCode::OK,
+        axum::Extension(outcome),
         [
             (http::header::CONTENT_TYPE, "text/event-stream"),
             (http::header::CACHE_CONTROL, "no-cache"),
@@ -2799,6 +2842,40 @@ mod auto_review_tests {
         assert_eq!(classifier.model.as_deref(), Some("gpt-5.6-sol"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn held_stream_preserves_quota_headers_after_a_short_reconnect() {
+        use super::{
+            EndpointKind, IntoResponse, MonitorHandle, StatusCode, await_held_stream_with,
+        };
+        use std::time::Duration;
+        let monitor = MonitorHandle::default();
+        monitor.request_started("quota", None, None, EndpointKind::Messages);
+        let progress = monitor.clone();
+        let response = await_held_stream_with(
+            async move {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                progress.request_reconnecting("quota");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("anthropic-ratelimit-unified-reset", "9999999999")],
+                    "Limit reached",
+                )
+                    .into_response()
+            },
+            Some(&monitor),
+            "quota",
+            Duration::from_secs(45),
+            Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers()["anthropic-ratelimit-unified-reset"],
+            "9999999999"
+        );
+    }
+
     #[tokio::test]
     async fn held_stream_emits_keep_alive_and_cancels_when_client_disconnects() {
         use super::{
@@ -2810,10 +2887,12 @@ mod auto_review_tests {
 
         let monitor = MonitorHandle::default();
         monitor.request_started("req-hold-1", None, None, EndpointKind::Messages);
-        monitor.request_held("req-hold-1", None);
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold_monitor = monitor.clone();
         let response = await_held_stream_with(
             async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                hold_monitor.request_reconnecting("req-hold-1");
                 let _ = release_rx.await;
                 (
                     StatusCode::OK,

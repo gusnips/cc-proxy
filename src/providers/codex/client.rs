@@ -498,6 +498,7 @@ struct HttpEventStreamState {
     auth_refresh_attempted: bool,
     use_responses_lite: bool,
     retries: u32,
+    reconnect_deadline: Option<tokio::time::Instant>,
 }
 
 impl HttpSseDecoder {
@@ -647,12 +648,14 @@ impl std::ops::Deref for OwnerAwareCodexResponse {
 const MAX_BUFFERED_TRANSPORT_RETRIES: u32 = 3;
 #[cfg(test)]
 const MAX_BUFFERED_TRANSPORT_ATTEMPTS: u32 = MAX_BUFFERED_TRANSPORT_RETRIES + 1;
+pub(super) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS: u64 = 300_000;
 const IMAGE_HEADER_TIMEOUT_MS: u64 = 300_000;
 /// Marks the error raised when the wait for the Codex response headers runs
 /// out, so the retry classifiers can tell it apart from a transport failure.
 const HTTP_RESPONSE_HEADERS_DETAIL: &str = "http_response_headers";
 const HTTP_TRANSPORT_ERROR_DETAIL: &str = "http_transport_error";
+pub(super) const HTTP_CONNECT_ERROR_DETAIL: &str = "http_connect_error";
 
 #[derive(Clone)]
 struct ProxyEnvironment {
@@ -734,7 +737,7 @@ fn codex_http_builder() -> reqwest::ClientBuilder {
     // Use HTTP/1.1 for translated Codex requests, including WebSocket fallback.
     reqwest::Client::builder()
         .http1_only()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
 }
 
 fn native_http_client(proxy_environment: &ProxyEnvironment) -> reqwest::Client {
@@ -824,6 +827,7 @@ pub struct CodexHttpClient {
     base_url: String,
     header_timeout_ms: u64,
     body_idle_timeout_ms: u64,
+    reconnect: Arc<super::reconnect::HttpReconnect>,
 }
 
 /// The client for each saved Codex account, made when a request first needs it.
@@ -831,6 +835,8 @@ pub struct CodexHttpClient {
 /// another account's token.
 pub struct CodexClients {
     by_account: std::sync::Mutex<std::collections::HashMap<String, Arc<CodexHttpClient>>>,
+    reconnect_by_endpoint:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<super::reconnect::HttpReconnect>>>,
     /// Tests: every request gets this client.
     #[cfg(test)]
     fixed: Option<Arc<CodexHttpClient>>,
@@ -846,6 +852,7 @@ impl CodexClients {
     pub fn new() -> Self {
         Self {
             by_account: Default::default(),
+            reconnect_by_endpoint: Default::default(),
             #[cfg(test)]
             fixed: None,
         }
@@ -902,16 +909,30 @@ impl CodexClients {
         Ok(by_account
             .entry(id.clone())
             .or_insert_with_key(|id| {
-                Arc::new(CodexHttpClient::with_auth(CodexTokenStore::new(
-                    accounts.store(id),
-                )))
+                let base_url = config::codex_base_url(CODEX_API_ENDPOINT);
+                let reconnect = self
+                    .reconnect_by_endpoint
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(base_url.clone())
+                    .or_default()
+                    .clone();
+                Arc::new(CodexHttpClient::with_auth(
+                    CodexTokenStore::new(accounts.store(id)),
+                    base_url,
+                    reconnect,
+                ))
             })
             .clone())
     }
 }
 
 impl CodexHttpClient {
-    fn with_auth(store: CodexTokenStore<DefaultCodexAuthStore>) -> Self {
+    fn with_auth(
+        store: CodexTokenStore<DefaultCodexAuthStore>,
+        base_url: String,
+        reconnect: Arc<super::reconnect::HttpReconnect>,
+    ) -> Self {
         let timeout_ms = config::codex_header_timeout_ms();
         let proxy_environment = ProxyEnvironment::from_env();
         Self {
@@ -923,7 +944,8 @@ impl CodexHttpClient {
             websocket_client: websocket_http_client(&proxy_environment),
             websocket_proxy_config: proxy_environment.websocket_proxy_config(),
             auth_manager: CodexAuthManager::new(store),
-            base_url: config::codex_base_url(CODEX_API_ENDPOINT),
+            base_url,
+            reconnect,
             header_timeout_ms: timeout_ms,
             body_idle_timeout_ms: HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS,
         }
@@ -945,6 +967,7 @@ impl CodexHttpClient {
             base_url,
             header_timeout_ms,
             body_idle_timeout_ms,
+            reconnect: Default::default(),
         }
     }
 
@@ -1345,6 +1368,7 @@ impl CodexHttpClient {
         let mut auth_refresh_attempted = false;
         let use_responses_lite = body.client_metadata.is_some();
         let mut retries = 0_u32;
+        let mut reconnect_deadline = None;
         // Codex can reason before sending HTTP headers. Use the normal header
         // timeout on every attempt; a shorter recovery timer cuts off valid replies.
         let (resp, response_headers, started_at) = loop {
@@ -1355,6 +1379,7 @@ impl CodexHttpClient {
                     ctx,
                     use_responses_lite,
                     &mut auth_refresh_attempted,
+                    &mut reconnect_deadline,
                 )
                 .await;
             match result {
@@ -1386,6 +1411,7 @@ impl CodexHttpClient {
                 auth_refresh_attempted,
                 use_responses_lite,
                 retries,
+                reconnect_deadline,
             },
             ctx.clone(),
         ))
@@ -1408,10 +1434,14 @@ impl CodexHttpClient {
         ctx: &RequestContext,
         use_responses_lite: bool,
         auth_refresh_attempted: &mut bool,
+        reconnect_deadline: &mut Option<tokio::time::Instant>,
     ) -> Result<(reqwest::Response, Vec<(String, String)>, Instant), CodexError> {
         loop {
             let (resp, started_at) = self
-                .start_post_http(auth, body_json, ctx, use_responses_lite)
+                .reconnect
+                .send(ctx, reconnect_deadline, || {
+                    self.start_post_http(auth, body_json, ctx, use_responses_lite)
+                })
                 .await?;
 
             if resp.status().as_u16() == 401 && !*auth_refresh_attempted {
@@ -1506,6 +1536,7 @@ impl CodexHttpClient {
             mut auth_refresh_attempted,
             use_responses_lite,
             mut retries,
+            mut reconnect_deadline,
         } = state;
         let client = self.clone();
         let body_idle_timeout_ms = self.body_idle_timeout_ms;
@@ -1883,6 +1914,7 @@ impl CodexHttpClient {
                             &ctx,
                             use_responses_lite,
                             &mut auth_refresh_attempted,
+                            &mut reconnect_deadline,
                         ) => result,
                     };
                     match next_attempt {
@@ -2531,6 +2563,11 @@ impl CodexHttpClient {
             })?
             .map_err(|error| {
                 let retryable = is_retryable_reqwest_error(&error);
+                let detail = if error.is_connect() {
+                    Some(HTTP_CONNECT_ERROR_DETAIL)
+                } else {
+                    retryable.then_some(HTTP_TRANSPORT_ERROR_DETAIL)
+                };
                 let error = error.without_url();
                 create_logger("codex").warn(
                     "http_send_failed",
@@ -2543,7 +2580,7 @@ impl CodexHttpClient {
                 CodexError {
                     status: 0,
                     message: format!("Codex connection failed: {error}"),
-                    detail: retryable.then(|| HTTP_TRANSPORT_ERROR_DETAIL.to_string()),
+                    detail: detail.map(str::to_string),
                     retry_after: None,
                     usage_limit: None,
                     origin: CodexErrorOrigin::Http,
@@ -3124,7 +3161,9 @@ fn codex_usage_limit_error(
 }
 
 fn retryable_http_stream_error(error: &CodexError) -> bool {
-    if error.usage_limit.is_some() {
+    if error.usage_limit.is_some()
+        || error.detail.as_deref() == Some(super::reconnect::RECONNECT_EXPIRED_DETAIL)
+    {
         return false;
     }
     if should_retry_status(error.status) || is_retryable_transport_error(error) {
@@ -3398,7 +3437,10 @@ fn is_retryable_transport_error(err: &CodexError) -> bool {
     if err.detail.as_deref() == Some(HTTP_RESPONSE_HEADERS_DETAIL) {
         return false;
     }
-    if err.detail.as_deref() == Some(HTTP_TRANSPORT_ERROR_DETAIL) {
+    if matches!(
+        err.detail.as_deref(),
+        Some(HTTP_CONNECT_ERROR_DETAIL | HTTP_TRANSPORT_ERROR_DETAIL)
+    ) {
         return true;
     }
     if err.origin == CodexErrorOrigin::WebSocketHandshake {
