@@ -8,6 +8,7 @@ pub(crate) mod events;
 pub mod images;
 pub mod native;
 pub mod rate_limits;
+mod reconnect;
 pub mod request_summary;
 pub mod search;
 pub mod transcription;
@@ -2043,7 +2044,7 @@ fn is_context_window_overflow(message: &str) -> bool {
 }
 
 fn codex_error_message(err: &client::CodexError) -> &str {
-    if err.status == 0 {
+    if err.status == 0 || err.detail.as_deref() == Some(reconnect::RECONNECT_EXPIRED_DETAIL) {
         err.message.as_str()
     } else {
         err.detail.as_deref().unwrap_or(&err.message)

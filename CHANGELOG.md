@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.24 (2026-12-16)
+
+- If a Codex stream can't connect over HTTP, cc-proxy keeps the turn open for up to 3 minutes while it tries to reconnect. Waiting chats share one reconnection attempt at a time. Cancel the turn to stop waiting. The proxy won't replay text or tool calls it already sent.
+
 ## v0.4.23 (2026-12-15)
 
 - Codex requests from Claude Code now use HTTP/1.1 when they take the HTTP path. This avoids the HTTP/2 stream resets that made retries fail and ended turns with a 502. The proxy still retries connection drops before output and does not replay a partial reply.
