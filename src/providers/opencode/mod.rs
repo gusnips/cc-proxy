@@ -1,3 +1,4 @@
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 mod bun_tls;
 pub mod chat;
 pub mod client;
