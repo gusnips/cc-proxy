@@ -3,6 +3,12 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.25 (2026-12-20)
+
+- Antigravity requests now use the official client identity, project setup, system prompt placement, and Gemini thinking, tool signatures, and usage, so models discovered from your account work on the Cloud Code wire. There is no built-in Antigravity model list: run `cc-proxy models refresh antigravity`.
+- OpenCode Go and OpenCode Zen use the v2 `/inference/...` endpoints and live `/models` discovery. Static Go and Zen model lists are gone; `cc-proxy models refresh` saves each model's wire endpoint and the public Zen catalog refreshes in the background.
+- OpenCode Zen free models send the OpenCode CLI identity, harness prompt, and tool manifest on chat, responses, messages, and google wires, and try your selected key before falling back to the public credential. Anonymous free Zen still needs Bun's fetch TLS fingerprint: curl, Node, and cc-proxy's Rust client get 429 `FreeUsageLimitError`. Keyed Zen and Go calls work.
+
 ## v0.4.24 (2026-12-16)
 
 - If a Codex stream can't connect over HTTP, cc-proxy keeps the turn open for up to 3 minutes while it tries to reconnect. Waiting chats share one reconnection attempt at a time. Cancel the turn to stop waiting. The proxy won't replay text or tool calls it already sent.
