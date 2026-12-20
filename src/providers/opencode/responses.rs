@@ -35,6 +35,7 @@ pub fn stream_body(
     upstream: OpenCodeResponse,
     message_id: String,
     model: String,
+    account: Option<&str>,
     monitor: Option<MonitorHandle>,
     req_id: String,
     traffic: Option<Arc<TrafficCapture>>,
@@ -42,7 +43,8 @@ pub fn stream_body(
     let state = ResponsesStreamState {
         upstream: upstream.into_stream(),
         decoder: SseDecoder::default(),
-        translator: LiveStreamTranslator::new(message_id, model),
+        translator: LiveStreamTranslator::new(message_id, model)
+            .with_account(Some(account.unwrap_or("opencode"))),
         pending_completion: None,
         done_seen: false,
         terminal: false,

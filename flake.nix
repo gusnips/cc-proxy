@@ -25,6 +25,12 @@
 
             cargoLock.lockFile = ./Cargo.lock;
 
+            nativeBuildInputs = with pkgs; [
+              cmake
+              perl
+              rustPlatform.bindgenHook
+            ];
+
             doCheck = false;
 
             meta = with pkgs.lib; {
@@ -56,6 +62,9 @@
               rust-analyzer
               rustfmt
               clippy
+              cmake
+              perl
+              rustPlatform.bindgenHook
             ];
 
             RUST_SRC_PATH = "${pkgs.rust.packages.stable.rustPlatform.rustLibSrc}";

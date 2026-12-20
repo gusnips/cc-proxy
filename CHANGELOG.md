@@ -3,6 +3,11 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.26 (2026-12-20)
+
+- OpenCode Zen free models now work with a Console account or without signing in. Free requests use the same TLS fingerprint as Bun, so Zen no longer answers them with a false 429 `FreeUsageLimitError` that leaves the account waiting for a reset. A saved account still goes first and falls back to the public credential.
+- OpenCode Responses streams send the reasoning signature again, so Claude Code can replay thinking on the next turn.
+
 ## v0.4.25 (2026-12-20)
 
 - Antigravity requests now use the official client identity, project setup, system prompt placement, and Gemini thinking, tool signatures, and usage, so models discovered from your account work on the Cloud Code wire. There is no built-in Antigravity model list: run `cc-proxy models refresh antigravity`.

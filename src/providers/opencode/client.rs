@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ const MAX_USAGE_RESPONSE_BYTES: usize = 64 * 1024;
 const USAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("cc-proxy/", env!("CARGO_PKG_VERSION"));
 
+type BodyStream = Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, ()>> + Send>>;
+
 pub struct OpenCodeClient {
     client: Arc<reqwest::Client>,
     base_url: reqwest::Url,
@@ -24,10 +27,14 @@ pub struct OpenCodeClient {
     api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     /// On a 401, retry once with `Bearer public` for Zen's free shelf.
     anonymous_fallback: bool,
+    /// Send HTTPS calls with Bun's TLS fingerprint for Zen's free tier.
+    bun_tls: bool,
 }
 
 pub struct OpenCodeResponse {
-    response: reqwest::Response,
+    status: StatusCode,
+    headers: http::HeaderMap,
+    body: BodyStream,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -82,10 +89,37 @@ pub struct OpenCodeError {
 }
 
 impl OpenCodeResponse {
+    fn from_reqwest(response: reqwest::Response) -> Self {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = Box::pin(response.bytes_stream().map(|chunk| chunk.map_err(|_| ())));
+        Self::from_parts(status, headers, body)
+    }
+
+    pub(super) fn from_parts(
+        status: StatusCode,
+        headers: http::HeaderMap,
+        body: BodyStream,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    fn headers(&self) -> &http::HeaderMap {
+        &self.headers
+    }
+
     pub fn into_stream(
         self,
     ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, OpenCodeError>> + Send {
-        self.response.bytes_stream().map(|chunk| {
+        self.body.map(|chunk| {
             chunk.map_err(|_| OpenCodeError {
                 status: StatusCode::BAD_GATEWAY,
                 retry_after: None,
@@ -132,9 +166,8 @@ impl OpenCodeClient {
     }
 
     /// This client, sending the public anonymous credential. OpenCode Zen's
-    /// free tier takes `Bearer public` and refuses a stale key. Anonymous free
-    /// access also needs Bun's fetch TLS fingerprint; reqwest/rustls is
-    /// answered 429 before the body is read, while a keyed call works.
+    /// free tier takes `Bearer public` and refuses a stale key. Free-tier
+    /// calls also need [`Self::with_bun_tls`] so Zen accepts the connection.
     pub fn anonymous(&self) -> Self {
         self.with_key(Some("public".to_string()))
     }
@@ -146,6 +179,7 @@ impl OpenCodeClient {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
             anonymous_fallback: true,
+            bun_tls: self.bun_tls,
         }
     }
 
@@ -157,6 +191,18 @@ impl OpenCodeClient {
             base_url: self.base_url.clone(),
             api_key: Arc::new(move || api_key.clone()),
             anonymous_fallback: self.anonymous_fallback,
+            bun_tls: self.bun_tls,
+        }
+    }
+
+    /// This client, sending HTTPS calls with Bun's TLS fingerprint.
+    pub fn with_bun_tls(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            anonymous_fallback: self.anonymous_fallback,
+            bun_tls: true,
         }
     }
 
@@ -181,7 +227,34 @@ impl OpenCodeClient {
             base_url,
             api_key: Arc::new(api_key),
             anonymous_fallback: false,
+            bun_tls: false,
         })
+    }
+
+    async fn send(
+        &self,
+        url: reqwest::Url,
+        mut headers: http::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<OpenCodeResponse, String> {
+        if !headers.contains_key(http::header::USER_AGENT) {
+            headers.insert(
+                http::header::USER_AGENT,
+                http::HeaderValue::from_static(USER_AGENT),
+            );
+        }
+        if self.bun_tls && url.scheme() == "https" {
+            return super::bun_tls::post(&url, headers, body).await;
+        }
+        let response = self
+            .client
+            .post(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(OpenCodeResponse::from_reqwest(response))
     }
 
     pub async fn post<T: Serialize + ?Sized>(
@@ -286,12 +359,19 @@ impl OpenCodeClient {
             );
         }
 
+        let request_failed = || OpenCodeError {
+            status: StatusCode::BAD_GATEWAY,
+            retry_after: None,
+            body: None,
+            message: format!("{provider_label} upstream request failed"),
+        };
+        let body_bytes = serde_json::to_vec(body).map_err(|_| request_failed())?;
         let mut request = self
             .client
-            .post(url)
+            .post(url.clone())
             .header(http::header::ACCEPT, accept)
             .header(http::header::CONTENT_TYPE, "application/json")
-            .json(body);
+            .body(body_bytes.clone());
         if provider_slug.starts_with("opencode") {
             request = request.header("x-opencode-session", &session_header_value);
         }
@@ -335,64 +415,25 @@ impl OpenCodeClient {
                 }
             }
         }
-        let retry = if self.can_fallback_anonymous(api_key) {
-            request.try_clone()
-        } else {
-            None
-        };
-        let response = request.send().await.map_err(|_| OpenCodeError {
-            status: StatusCode::BAD_GATEWAY,
-            retry_after: None,
-            body: None,
-            message: format!("{provider_label} upstream request failed"),
-        })?;
+        let headers = request
+            .build()
+            .map_err(|_| request_failed())?
+            .headers()
+            .clone();
+        let fallback = self.can_fallback_anonymous(api_key);
+        let retry_headers = fallback.then(|| headers.clone());
+        let retry_body = fallback.then(|| body_bytes.clone());
+        let response = self
+            .send(url.clone(), headers, body_bytes)
+            .await
+            .map_err(|_| request_failed())?;
         let response = if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(retry) = retry
+            && let (Some(mut retry_headers), Some(retry_body)) = (retry_headers, retry_body)
         {
-            let mut retry = retry.build().map_err(|_| OpenCodeError {
-                status: StatusCode::BAD_GATEWAY,
-                retry_after: None,
-                body: None,
-                message: format!("{provider_label} upstream request failed"),
-            })?;
-            let headers = retry.headers_mut();
-            match endpoint {
-                EndpointKind::ChatCompletions | EndpointKind::Responses => {
-                    headers.insert(
-                        http::header::AUTHORIZATION,
-                        http::HeaderValue::from_static("Bearer public"),
-                    );
-                }
-                EndpointKind::Messages => {
-                    headers.insert(
-                        http::HeaderName::from_static("x-api-key"),
-                        http::HeaderValue::from_static("public"),
-                    );
-                    headers.insert(
-                        http::header::AUTHORIZATION,
-                        http::HeaderValue::from_static("Bearer public"),
-                    );
-                }
-                EndpointKind::Google => {
-                    headers.insert(
-                        http::HeaderName::from_static("x-goog-api-key"),
-                        http::HeaderValue::from_static("public"),
-                    );
-                    headers.insert(
-                        http::header::AUTHORIZATION,
-                        http::HeaderValue::from_static("Bearer public"),
-                    );
-                }
-            }
-            self.client
-                .execute(retry)
+            set_public_auth(&mut retry_headers, endpoint);
+            self.send(url, retry_headers, retry_body)
                 .await
-                .map_err(|_| OpenCodeError {
-                    status: StatusCode::BAD_GATEWAY,
-                    retry_after: None,
-                    body: None,
-                    message: format!("{provider_label} upstream request failed"),
-                })?
+                .map_err(|_| request_failed())?
         } else {
             response
         };
@@ -410,7 +451,7 @@ impl OpenCodeClient {
         if !response.status().is_success() {
             return Err(rejected_response(response, api_key).await);
         }
-        Ok(OpenCodeResponse { response })
+        Ok(response)
     }
 
     pub async fn get_usage(&self) -> Result<OpenCodeUsageResponse, OpenCodeError> {
@@ -439,9 +480,13 @@ impl OpenCodeClient {
                 .to_string(),
             })?;
         if !response.status().is_success() {
-            return Err(rejected_response(response, Some(&api_key)).await);
+            return Err(rejected_response(
+                OpenCodeResponse::from_reqwest(response),
+                Some(&api_key),
+            )
+            .await);
         }
-        let bytes = OpenCodeResponse { response }
+        let bytes = OpenCodeResponse::from_reqwest(response)
             .into_bytes_with_limit(
                 MAX_USAGE_RESPONSE_BYTES,
                 "OpenCode Go usage response exceeds the size limit",
@@ -640,12 +685,19 @@ impl OpenCodeClient {
             );
         }
 
+        let request_failed = |err: String| OpenCodeError {
+            status: StatusCode::BAD_GATEWAY,
+            retry_after: None,
+            body: None,
+            message: format!("{provider_label} upstream request failed: {err}"),
+        };
+        let body_bytes = serde_json::to_vec(body).map_err(|err| request_failed(err.to_string()))?;
         let mut request = self
             .client
-            .post(url)
+            .post(url.clone())
             .header(http::header::ACCEPT, accept)
             .header(http::header::CONTENT_TYPE, "application/json")
-            .json(body);
+            .body(body_bytes.clone());
         if provider_slug.starts_with("opencode") {
             request = request.header("x-opencode-session", &session_header_value);
         }
@@ -672,44 +724,25 @@ impl OpenCodeClient {
                 }
             }
         }
-        let retry = if self.can_fallback_anonymous(api_key) {
-            request.try_clone()
-        } else {
-            None
-        };
-        let response = request.send().await.map_err(|err| OpenCodeError {
-            status: StatusCode::BAD_GATEWAY,
-            retry_after: None,
-            body: None,
-            message: format!("{provider_label} upstream request failed: {err}"),
-        })?;
+        let headers = request
+            .build()
+            .map_err(|err| request_failed(err.to_string()))?
+            .headers()
+            .clone();
+        let fallback = self.can_fallback_anonymous(api_key);
+        let retry_headers = fallback.then(|| headers.clone());
+        let retry_body = fallback.then(|| body_bytes.clone());
+        let response = self
+            .send(url.clone(), headers, body_bytes)
+            .await
+            .map_err(request_failed)?;
         let response = if response.status() == StatusCode::UNAUTHORIZED
-            && let Some(retry) = retry
+            && let (Some(mut retry_headers), Some(retry_body)) = (retry_headers, retry_body)
         {
-            let mut retry = retry.build().map_err(|err| OpenCodeError {
-                status: StatusCode::BAD_GATEWAY,
-                retry_after: None,
-                body: None,
-                message: format!("{provider_label} upstream request failed: {err}"),
-            })?;
-            let headers = retry.headers_mut();
-            headers.insert(
-                http::HeaderName::from_static("x-goog-api-key"),
-                http::HeaderValue::from_static("public"),
-            );
-            headers.insert(
-                http::header::AUTHORIZATION,
-                http::HeaderValue::from_static("Bearer public"),
-            );
-            self.client
-                .execute(retry)
+            set_public_auth(&mut retry_headers, EndpointKind::Google);
+            self.send(url, retry_headers, retry_body)
                 .await
-                .map_err(|err| OpenCodeError {
-                    status: StatusCode::BAD_GATEWAY,
-                    retry_after: None,
-                    body: None,
-                    message: format!("{provider_label} upstream request failed: {err}"),
-                })?
+                .map_err(request_failed)?
         } else {
             response
         };
@@ -727,7 +760,7 @@ impl OpenCodeClient {
         if !response.status().is_success() {
             return Err(rejected_response(response, api_key).await);
         }
-        Ok(OpenCodeResponse { response })
+        Ok(response)
     }
 
     fn usage_url(&self) -> reqwest::Url {
@@ -754,14 +787,45 @@ fn upstream_betas(header: &str) -> Option<String> {
     (!betas.is_empty()).then(|| betas.join(","))
 }
 
-async fn rejected_response(response: reqwest::Response, secret: Option<&str>) -> OpenCodeError {
+fn set_public_auth(headers: &mut http::HeaderMap, endpoint: EndpointKind) {
+    match endpoint {
+        EndpointKind::ChatCompletions | EndpointKind::Responses => {
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer public"),
+            );
+        }
+        EndpointKind::Messages => {
+            headers.insert(
+                http::HeaderName::from_static("x-api-key"),
+                http::HeaderValue::from_static("public"),
+            );
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer public"),
+            );
+        }
+        EndpointKind::Google => {
+            headers.insert(
+                http::HeaderName::from_static("x-goog-api-key"),
+                http::HeaderValue::from_static("public"),
+            );
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer public"),
+            );
+        }
+    }
+}
+
+async fn rejected_response(response: OpenCodeResponse, secret: Option<&str>) -> OpenCodeError {
     let status = response.status();
     let retry_after = response
         .headers()
         .get(http::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let mut stream = response.bytes_stream();
+    let mut stream = response.into_stream();
     let mut body = Vec::new();
     while body.len() < 64 * 1024 {
         let Some(chunk) = stream.next().await else {
@@ -797,7 +861,7 @@ async fn rejected_response(response: reqwest::Response, secret: Option<&str>) ->
     }
 }
 
-fn safe_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
+fn safe_headers(headers: &http::HeaderMap) -> serde_json::Value {
     let mut result = serde_json::Map::new();
     for name in [
         "content-type",
