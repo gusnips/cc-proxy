@@ -1,6 +1,7 @@
-//! OpenCode Zen accounts: the Console device sign-in, the token each account
-//! keeps, and its renewal. Mirrors the `opencode-zen` flow in
-//! `@providerkit/core` (the one tabrunner uses), so both get the same sign-in.
+//! OpenCode Zen accounts: the Console device sign-in, Console API keys, the
+//! token each account keeps, and its renewal. Mirrors the `opencode-zen` flow
+//! in `@providerkit/core` (the one tabrunner uses), so both get the same
+//! sign-in.
 
 use std::time::Duration;
 
@@ -36,6 +37,21 @@ pub struct StoredAuth {
 }
 
 impl StoredAuth {
+    /// A Console API key (personal or service account) does not expire and has
+    /// nothing to renew, so it is kept as an access token on its own.
+    pub fn from_api_key(key: &str) -> anyhow::Result<Self> {
+        let access = key.trim();
+        if access.is_empty() {
+            anyhow::bail!("no API key provided");
+        }
+        Ok(Self {
+            access: access.to_string(),
+            refresh: String::new(),
+            expires_at_ms: 0,
+            org_id: None,
+        })
+    }
+
     fn from_token(body: &Value, fallback_refresh: Option<&str>) -> anyhow::Result<Self> {
         let access = body["access_token"]
             .as_str()
@@ -201,7 +217,7 @@ pub fn login() -> anyhow::Result<StoredAuth> {
         .unwrap_or("/console/device");
     let uri = verification_url(&console, raw_uri);
     let interval = device["interval"].as_u64().unwrap_or(5).max(1);
-    let expires_in = device["expires_in"].as_u64().unwrap_or(600);
+    let expires_in = device["expires_in"].as_u64().unwrap_or(900);
 
     println!("Open this URL to sign in to OpenCode Console:");
     println!("  {uri}");
@@ -233,12 +249,28 @@ pub fn login() -> anyhow::Result<StoredAuth> {
         }
         match body["error"].as_str() {
             Some("authorization_pending") => continue,
-            Some("slow_down") => wait += Duration::from_secs(5),
-            Some(error) => anyhow::bail!("OpenCode device sign-in failed: {error}"),
+            Some("slow_down") => wait = slow_down_wait(wait, &body),
+            Some(error) => {
+                let description = body["error_description"]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!(": {text}"))
+                    .unwrap_or_default();
+                anyhow::bail!("OpenCode device sign-in failed: {error}{description}")
+            }
             None => anyhow::bail!("Unexpected response from OpenCode Console"),
         }
     }
     anyhow::bail!("OpenCode device sign-in timed out")
+}
+
+/// RFC 8628: `slow_down` adds five seconds and never shortens a longer
+/// interval the Console names.
+fn slow_down_wait(wait: Duration, body: &Value) -> Duration {
+    let server = body["interval"]
+        .as_u64()
+        .map_or(Duration::ZERO, Duration::from_secs);
+    (wait + Duration::from_secs(5)).max(server)
 }
 
 /// The one login Zen kept before accounts existed: an API key in `config.json`.
@@ -356,5 +388,28 @@ mod tests {
             org_id: Some("org_123".into()),
         };
         assert_eq!(identity(&auth).as_deref(), Some("org_123"));
+    }
+
+    #[test]
+    fn an_api_key_is_kept_without_refresh_or_expiry() {
+        let auth = StoredAuth::from_api_key("  oc_sk_example  ").unwrap();
+        assert_eq!(auth.access, "oc_sk_example");
+        assert!(auth.refresh.is_empty());
+        assert_eq!(auth.expires_at_ms, 0);
+        assert!(identity(&auth).is_none());
+        assert!(StoredAuth::from_api_key("   ").is_err());
+    }
+
+    #[test]
+    fn slow_down_waits_longer_when_the_console_names_a_longer_interval() {
+        let step = Duration::from_secs(5);
+        assert_eq!(
+            slow_down_wait(step, &serde_json::json!({})),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            slow_down_wait(step, &serde_json::json!({ "interval": 30 })),
+            Duration::from_secs(30)
+        );
     }
 }
