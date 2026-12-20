@@ -1,9 +1,14 @@
 //! Google Antigravity (Cloud Code Assist) OAuth provider, ported from
 //! `../tabrunner/refs/opencodex/src/oauth/google-antigravity.ts` and
-//! `src/adapters/google-antigravity-wire.ts`.
+//! `src/adapters/google-antigravity-wire.ts`, with the Gemini wire behaviour
+//! of `badrisnarayanan/antigravity-claude-proxy`.
+
+mod identity;
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -23,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::accounts::{AccountAuthStore, Accounts};
 use crate::anthropic::{
     error::json_error,
-    schema::{CountTokensResponse, MessagesRequest},
+    schema::{CountTokensResponse, Message, MessagesRequest},
 };
 use crate::auth::{AuthStorage, FileAuthStore};
 use crate::paths;
@@ -31,6 +36,7 @@ use crate::provider::{
     AuthState, CliHandlers, Generation, GenerationBody, Provider, ProviderError, ProviderErrorKind,
     RequestContext,
 };
+use crate::providers::gemini_signatures::{ReplySignatureContext, SignatureStore};
 use crate::providers::kimi::count_tokens;
 use crate::providers::opencode::{
     capture_buffered_upstream, google, sse_response, update_buffered_usage,
@@ -66,30 +72,22 @@ const SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/experimentsandconfigs",
 ];
 
-pub(crate) const IDE_USER_AGENT: &str =
-    "antigravity/ide/2.5.5 (os_type=windows; arch=amd64; aidev_client; auth_method=oauth)";
-const CLI_USER_AGENT: &str =
-    "antigravity/cli/1.3.4 (os_type=darwin; arch=arm64; aidev_client; auth_method=oauth)";
+/// The only system instruction Cloud Code sees. Cloud Code classifies caller
+/// system prompts and answers some of Claude Code's text with an opaque 429,
+/// so the caller's prompt travels in the first user turn instead.
+const ANTIGRAVITY_SYSTEM_INSTRUCTION: &str = "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question.**Absolute paths only****Proactiveness**";
 
-const REJECTED_CLAUDE_SDK_PARAGRAPH: &str =
-    "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-
-/// Fallback wire models used before `:fetchAvailableModels` has been saved.
-pub const ANTIGRAVITY_FALLBACK_MODELS: &[&str] = &[
-    "gemini-4-argon-medium",
-    "gemini-4-argon-high",
-    "gemini-4-argon-low",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "claude-opus-5-5-low",
-    "claude-opus-5-5-medium",
-    "claude-opus-5-5-high",
-    "claude-sonnet-5-5-low",
-    "claude-sonnet-5-5-medium",
-    "claude-sonnet-5-5-high",
-    "gpt-oss-120b-medium",
+/// Whole-word, case-sensitive names that make Cloud Code answer 429.
+/// Lower-case header names and file names like CLAUDE.md stay untouched.
+const IDENTITY_SCRUB: [(&str, &str); 5] = [
+    ("Nous Research", "the assistant team"),
+    ("Hermes Agent", "the assistant"),
+    ("Hermes", "the assistant"),
+    ("Claude Code", "the assistant"),
+    ("Anthropic", "the vendor"),
 ];
+
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,21 +151,15 @@ fn client_secret() -> String {
         .unwrap_or_else(|| DEFAULT_CLIENT_SECRET_PARTS.concat())
 }
 
-fn user_agent_for_wire_model(wire_model: &str) -> &'static str {
-    if wire_model.starts_with("gemini-") && wire_model.split('-').any(|word| word == "argon") {
-        CLI_USER_AGENT
-    } else {
-        IDE_USER_AGENT
-    }
+fn signature_store_path() -> PathBuf {
+    paths::provider_auth_file("antigravity").with_file_name("signatures.json")
 }
 
+/// The account's live model list, saved by `:fetchAvailableModels`. Nothing
+/// is hardcoded: an account that has not refreshed yet advertises no models
+/// until it does.
 fn wire_models() -> Vec<String> {
-    super::model_catalog::load("antigravity").unwrap_or_else(|| {
-        ANTIGRAVITY_FALLBACK_MODELS
-            .iter()
-            .map(|model| (*model).to_string())
-            .collect()
-    })
+    super::model_catalog::load("antigravity").unwrap_or_default()
 }
 
 /// Collapses `-low` / `-medium` / `-high` wire families into their base model
@@ -218,32 +210,57 @@ pub fn catalog_models() -> Vec<String> {
     out
 }
 
-/// Parses `:fetchAvailableModels` JSON (`agentModelSorts[].groups[].modelIds`)
-/// into the ordered list of agent wire model IDs.
+/// Parses `:fetchAvailableModels` JSON (`agentModelSorts[].groups[].modelIds`
+/// and `tieredModelIds`) into the ordered list of agent wire model IDs.
+/// Placeholder ids for models the account cannot use are left out.
 fn parse_available_models(body: &Value) -> Vec<String> {
     let Some(models) = body.get("models").and_then(Value::as_object) else {
         return Vec::new();
     };
-    let Some(sorts) = body.get("agentModelSorts").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for sort in sorts {
-        let Some(groups) = sort.get("groups").and_then(Value::as_array) else {
-            continue;
-        };
-        for group in groups {
-            let Some(ids) = group.get("modelIds").and_then(Value::as_array) else {
-                continue;
-            };
-            for id in ids.iter().filter_map(Value::as_str) {
-                if !id.is_empty()
-                    && models.contains_key(id)
-                    && !out.iter().any(|existing| existing == id)
-                {
-                    out.push(id.to_string());
-                }
+    let mut push = |id: &str| {
+        let usable = !id.is_empty()
+            && !id.ends_with("-disabled")
+            && models
+                .get(id)
+                .is_some_and(|meta| meta.get("disabled").and_then(Value::as_bool) != Some(true))
+            && !out.iter().any(|existing| existing == id);
+        if usable {
+            out.push(id.to_string());
+        }
+    };
+    for sort in body
+        .get("agentModelSorts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for group in sort
+            .get("groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for id in group
+                .get("modelIds")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                push(id);
             }
+        }
+    }
+    for ids in body
+        .get("tieredModelIds")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|tiers| tiers.values())
+        .filter_map(Value::as_array)
+    {
+        for id in ids.iter().filter_map(Value::as_str) {
+            push(id);
         }
     }
     out
@@ -377,9 +394,7 @@ pub fn refresh_models() -> Result<Vec<String>> {
     for base in [DAILY_API, PROD_API] {
         let resp = client
             .post(format!("{base}/{API_VERSION}:fetchAvailableModels"))
-            .header("Authorization", format!("Bearer {}", auth.access))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", CLI_USER_AGENT)
+            .headers(identity::header_map(&auth.access, None))
             .json(&json!({ "project": auth.project_id }))
             .send();
         match resp {
@@ -469,10 +484,35 @@ fn wire_model(raw: &str, effort: Option<&str>, known: &[String]) -> Option<Strin
     Some(id.to_string())
 }
 
-fn antigravity_session_id(session_id: Option<&str>) -> String {
+fn first_user_text(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| crate::providers::gemini_signatures::reply_text(&message.content))
+        .find(|text| !text.trim().is_empty())
+}
+
+/// A stable id per conversation: the client's session id when it sends one,
+/// else a digest of the account and the first user message, so cache affinity
+/// survives clients that send no session header.
+fn antigravity_session_id(
+    session_id: Option<&str>,
+    auth: &StoredAntigravityAuth,
+    body: &MessagesRequest,
+) -> String {
     let seed = session_id
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| {
+            first_user_text(&body.messages).map(|text| {
+                let account = auth
+                    .email
+                    .as_deref()
+                    .filter(|email| !email.is_empty())
+                    .unwrap_or(auth.project_id.as_str());
+                format!("{account}\0{text}")
+            })
+        })
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let digest = Sha256::digest(seed.as_bytes());
     let mut bytes = [0u8; 8];
@@ -511,59 +551,92 @@ fn decode_jwt_email(token: &str) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+fn plan_from_load_code_assist(body: &Value) -> Option<String> {
+    body.pointer("/paidTier/id")
+        .or_else(|| body.pointer("/currentTier/id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn default_tier_id(body: &Value) -> Option<String> {
+    let tiers = body.get("allowedTiers")?.as_array()?;
+    tiers
+        .iter()
+        .find(|tier| tier.get("isDefault").and_then(Value::as_bool) == Some(true))
+        .or_else(|| tiers.first())
+        .and_then(|tier| tier.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn discover_project_blocking(
     client: &reqwest::blocking::Client,
     access_token: &str,
 ) -> Result<(String, Option<String>)> {
-    if let Ok(resp) = client
-        .post(format!("{PROD_API}/{API_VERSION}:loadCodeAssist"))
-        .header("Authorization", format!("Bearer {access_token}"))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", IDE_USER_AGENT)
-        .json(&json!({ "metadata": { "ideType": "ANTIGRAVITY" } }))
-        .send()
-        && resp.status().is_success()
-        && let Ok(body) = resp.json::<Value>()
-    {
-        let plan = body
-            .pointer("/paidTier/id")
-            .or_else(|| body.pointer("/currentTier/id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if let Some(project_id) = extract_project_id(&body) {
-            return Ok((project_id, plan));
-        }
-    }
-
-    for _ in 0..5 {
-        if let Ok(resp) = client
-            .post(format!("{DAILY_API}/{API_VERSION}:onboardUser"))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .header("Content-Type", "application/json")
-            .header("User-Agent", IDE_USER_AGENT)
+    let mut loaded: Option<Value> = None;
+    for base in [PROD_API, DAILY_API] {
+        let resp = client
+            .post(format!("{base}/{API_VERSION}:loadCodeAssist"))
+            .headers(identity::header_map(access_token, None))
             .json(&json!({
-                "tier_id": "free-tier",
-                "metadata": {
-                    "ide_type": "ANTIGRAVITY",
-                    "ide_name": "antigravity",
-                    "ide_version": "2.5.5"
-                }
+                "metadata": identity::client_metadata(),
+                "mode": 1
             }))
-            .send()
+            .send();
+        if let Ok(resp) = resp
             && resp.status().is_success()
             && let Ok(body) = resp.json::<Value>()
-            && body.get("done").and_then(Value::as_bool) == Some(true)
-            && let Some(resp_obj) = body.get("response")
-            && let Some(project_id) = extract_project_id(resp_obj)
         {
-            return Ok((project_id, Some("free-tier".to_string())));
+            if let Some(project_id) = extract_project_id(&body) {
+                return Ok((project_id, plan_from_load_code_assist(&body)));
+            }
+            loaded = Some(body);
+            break;
         }
-        std::thread::sleep(Duration::from_secs(2));
     }
 
-    bail!(
-        "Antigravity login could not discover a Cloud Code Assist project for this Google account."
-    )
+    let plan = loaded.as_ref().and_then(plan_from_load_code_assist);
+    let tier_id = loaded
+        .as_ref()
+        .and_then(default_tier_id)
+        .unwrap_or_else(|| "free-tier".to_string());
+    let request = json!({
+        "tierId": tier_id,
+        "metadata": identity::client_metadata()
+    });
+    for base in [DAILY_API, PROD_API] {
+        for attempt in 0..10 {
+            let resp = client
+                .post(format!("{base}/{API_VERSION}:onboardUser"))
+                .headers(identity::header_map(access_token, None))
+                .json(&request)
+                .send();
+            match resp {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(body) = resp.json::<Value>()
+                        && body.get("done").and_then(Value::as_bool) == Some(true)
+                        && let Some(response) = body.get("response")
+                        && let Some(project_id) = extract_project_id(response)
+                    {
+                        return Ok((project_id, plan.or_else(|| Some(tier_id.clone()))));
+                    }
+                }
+                // An endpoint that refuses the onboarding is not retried;
+                // the other endpoint gets its own tries.
+                Ok(_) | Err(_) => break,
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+
+    // Matches the reference client's fallback when onboarding cannot find a
+    // managed project.
+    Ok((
+        identity::DEFAULT_PROJECT_ID.to_string(),
+        plan.or(Some(tier_id)),
+    ))
 }
 
 pub(crate) async fn load_valid_auth(
@@ -586,30 +659,129 @@ async fn load_valid_auth_from_store(
         .map_err(auth_storage_error)?
 }
 
+/// Claude Code injects a billing pseudo-header line into the system prompt;
+/// Cloud Code answers a request containing it with an opaque 429.
+fn strip_billing_header(text: &str) -> String {
+    if !text.to_ascii_lowercase().contains(BILLING_HEADER_PREFIX) {
+        return text.to_string();
+    }
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            !line
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with(BILLING_HEADER_PREFIX)
+        })
+        .collect();
+    kept.trim().to_string()
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn replace_whole_word(text: &str, term: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(term) {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + term.len()..];
+        let before_ok = out.chars().next_back().is_none_or(|ch| !is_word_char(ch));
+        let after_ok = after.chars().next().is_none_or(|ch| !is_word_char(ch));
+        if before_ok && after_ok {
+            out.push_str(replacement);
+        } else {
+            out.push_str(term);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scrub_client_identity(text: &str) -> String {
+    IDENTITY_SCRUB
+        .iter()
+        .fold(text.to_string(), |text, (term, replacement)| {
+            replace_whole_word(&text, term, replacement)
+        })
+}
+
+/// The caller's system prompt, billing lines stripped and client names
+/// neutralised, ready to travel in the first user turn.
+fn caller_system_text(inner: &Value) -> Option<String> {
+    let texts: Vec<String> = inner
+        .get("systemInstruction")
+        .and_then(|instruction| instruction.get("parts"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .map(|text| scrub_client_identity(&strip_billing_header(text)))
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+fn reply_signature_context(
+    store: &Arc<SignatureStore>,
+    wire_model: &str,
+    body: &MessagesRequest,
+) -> Option<ReplySignatureContext> {
+    (Family::of_model(wire_model) == Family::Gemini).then(|| {
+        ReplySignatureContext::from_messages(
+            store.clone(),
+            wire_model,
+            body.extra.get("system").cloned(),
+            &body.messages,
+        )
+    })
+}
+
 fn build_antigravity_envelope(
     body: &MessagesRequest,
     wire_model: &str,
     project_id: &str,
-    session_id: Option<&str>,
+    session_id: &str,
+    signature_context: Option<&ReplySignatureContext>,
 ) -> Result<Value> {
-    let mut inner = google::prepare_request(body, google::ToolSchemas::OpenApi)?;
-    if let Some(parts) = inner
-        .pointer_mut("/systemInstruction/parts")
-        .and_then(Value::as_array_mut)
-    {
-        for part in parts {
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                let cleaned = text
-                    .split("\n\n")
-                    .filter(|p| *p != REJECTED_CLAUDE_SDK_PARAGRAPH)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                part["text"] = Value::String(cleaned);
+    let gemini = signature_context.map(|context| google::GeminiWire {
+        store: context.store.as_ref(),
+        model: &context.model,
+        system: context.system.as_ref(),
+    });
+    let mut inner = google::prepare_request_with(body, google::ToolSchemas::OpenApi, gemini)?;
+
+    let caller_system = caller_system_text(&inner);
+    if let Some(map) = inner.as_object_mut() {
+        map.remove("systemInstruction");
+    }
+    inner["systemInstruction"] = json!({
+        "role": "user",
+        "parts": [{ "text": ANTIGRAVITY_SYSTEM_INSTRUCTION }]
+    });
+    if let Some(text) = caller_system {
+        let part = json!({
+            "text": format!("<system-instructions>\n{text}\n</system-instructions>")
+        });
+        let contents = inner["contents"]
+            .as_array_mut()
+            .context("Antigravity request has no contents")?;
+        let first_plain_user = contents.first().is_some_and(|content| {
+            content.get("role").and_then(Value::as_str) == Some("user")
+                && content.pointer("/parts/0/functionResponse").is_none()
+        });
+        if first_plain_user {
+            if let Some(parts) = contents[0].get_mut("parts").and_then(Value::as_array_mut) {
+                parts.insert(0, part);
             }
+        } else {
+            contents.insert(0, json!({ "role": "user", "parts": [part] }));
         }
     }
-    inner["sessionId"] = Value::String(antigravity_session_id(session_id));
-    if wire_model.contains("claude") {
+    inner["sessionId"] = Value::String(session_id.to_string());
+    if wire_model.contains("claude") && inner.get("toolConfig").is_none() {
         inner["toolConfig"] = json!({
             "functionCallingConfig": {
                 "mode": "VALIDATED"
@@ -709,14 +881,12 @@ pub(crate) struct Bucket {
 pub(crate) fn quota_request(
     client: &reqwest::Client,
     auth: &StoredAntigravityAuth,
-    user_agent: &str,
 ) -> reqwest::RequestBuilder {
     client
         .post(format!(
             "{DAILY_API}/{API_VERSION}:retrieveUserQuotaSummary"
         ))
-        .bearer_auth(&auth.access)
-        .header("User-Agent", user_agent)
+        .headers(identity::header_map(&auth.access, None))
         .json(&json!({ "project": auth.project_id }))
 }
 
@@ -779,7 +949,7 @@ async fn family_reset(
     auth: &StoredAntigravityAuth,
     wire_model: &str,
 ) -> Option<u64> {
-    let response = quota_request(client, auth, user_agent_for_wire_model(wire_model))
+    let response = quota_request(client, auth)
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -817,9 +987,7 @@ async fn quota_reset(
 ) -> Option<u64> {
     let response = client
         .post(format!("{PROD_API}/{API_VERSION}:retrieveUserQuota"))
-        .header("Authorization", format!("Bearer {}", auth.access))
-        .header("Content-Type", "application/json")
-        .header("User-Agent", user_agent_for_wire_model(wire_model))
+        .headers(identity::header_map(&auth.access, None))
         .timeout(Duration::from_secs(5))
         .json(&json!({ "project": auth.project_id }))
         .send()
@@ -851,7 +1019,9 @@ fn quota_reset_from(body: &Value, wire_model: &str, now: u64) -> Option<u64> {
         .filter(|until| *until > now)
 }
 
-pub struct AntigravityProvider;
+pub struct AntigravityProvider {
+    signatures: Arc<SignatureStore>,
+}
 
 impl Default for AntigravityProvider {
     fn default() -> Self {
@@ -861,7 +1031,9 @@ impl Default for AntigravityProvider {
 
 impl AntigravityProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            signatures: Arc::new(SignatureStore::open(signature_store_path())),
+        }
     }
 
     async fn post_cca(
@@ -870,6 +1042,7 @@ impl AntigravityProvider {
         envelope: &Value,
         stream: bool,
         auth: &StoredAntigravityAuth,
+        session_id: &str,
     ) -> Result<reqwest::Response, ProviderError> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -886,12 +1059,15 @@ impl AntigravityProvider {
         } else {
             "generateContent"
         };
+        let mut headers = identity::header_map(&auth.access, Some(session_id));
         let accept = if stream {
             "text/event-stream"
         } else {
             "application/json"
         };
-        let ua = user_agent_for_wire_model(wire_model);
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(accept) {
+            headers.insert(reqwest::header::ACCEPT, value);
+        }
         let endpoints = [DAILY_API, PROD_API];
         let mut last_err = None;
 
@@ -899,10 +1075,7 @@ impl AntigravityProvider {
             let url = format!("{base}/{API_VERSION}:{action}");
             let resp = client
                 .post(&url)
-                .header("Authorization", format!("Bearer {}", auth.access))
-                .header("Accept", accept)
-                .header("Content-Type", "application/json")
-                .header("User-Agent", ua)
+                .headers(headers.clone())
                 .json(envelope)
                 .send()
                 .await;
@@ -972,11 +1145,14 @@ impl AntigravityProvider {
             monitor.model_resolved(&ctx.req_id, &wire_model);
             monitor.upstream_started(&ctx.req_id);
         }
+        let session_id = antigravity_session_id(ctx.session_id.as_deref(), &auth, &body);
+        let signature_context = reply_signature_context(&self.signatures, &wire_model, &body);
         let envelope = match build_antigravity_envelope(
             &body,
             &wire_model,
             &auth.project_id,
-            ctx.session_id.as_deref(),
+            &session_id,
+            signature_context.as_ref(),
         ) {
             Ok(env) => env,
             Err(err) => {
@@ -987,7 +1163,10 @@ impl AntigravityProvider {
                 );
             }
         };
-        let resp = match self.post_cca(&wire_model, &envelope, false, &auth).await {
+        let resp = match self
+            .post_cca(&wire_model, &envelope, false, &auth, &session_id)
+            .await
+        {
             Ok(r) => r,
             Err(err) => return err.response(),
         };
@@ -1003,8 +1182,13 @@ impl AntigravityProvider {
         };
         capture_buffered_upstream(&ctx, &bytes, "json");
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let value = match google::accumulate_response("Antigravity", &bytes, &message_id, requested)
-        {
+        let value = match google::accumulate_response(
+            "Antigravity",
+            &bytes,
+            &message_id,
+            requested,
+            signature_context.as_ref(),
+        ) {
             Ok(v) => v,
             Err(err) => {
                 return upstream_error::translation_error(
@@ -1085,11 +1269,14 @@ impl Provider for AntigravityProvider {
             monitor.model_resolved(&ctx.req_id, &wire_model);
             monitor.upstream_started(&ctx.req_id);
         }
+        let session_id = antigravity_session_id(ctx.session_id.as_deref(), &auth, &body);
+        let signature_context = reply_signature_context(&self.signatures, &wire_model, &body);
         let envelope = build_antigravity_envelope(
             &body,
             &wire_model,
             &auth.project_id,
-            ctx.session_id.as_deref(),
+            &session_id,
+            signature_context.as_ref(),
         )
         .map_err(|e| {
             ProviderError::new(
@@ -1098,16 +1285,21 @@ impl Provider for AntigravityProvider {
                 e.to_string(),
             )
         })?;
-        let resp = self.post_cca(&wire_model, &envelope, true, &auth).await?;
+        let resp = self
+            .post_cca(&wire_model, &envelope, true, &auth, &session_id)
+            .await?;
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let stream = google::stream_body(
             resp.bytes_stream().map(|c| c.map_err(|_| ())),
-            "Antigravity",
-            message_id,
-            requested.to_string(),
-            ctx.monitor.clone(),
-            ctx.req_id.clone(),
-            ctx.traffic.clone(),
+            google::StreamInfo {
+                provider_name: "Antigravity",
+                message_id,
+                requested_model: requested.to_string(),
+                signature_context,
+                monitor: ctx.monitor.clone(),
+                req_id: ctx.req_id.clone(),
+                traffic: ctx.traffic.clone(),
+            },
         );
         Ok(Generation {
             body: GenerationBody::LiveSse(stream),
@@ -1615,19 +1807,167 @@ mod tests {
             collapsed_models(&["partial-low".into(), "partial-medium".into()]),
             ["partial-low", "partial-medium"]
         );
-        assert_eq!(
-            user_agent_for_wire_model("gemini-9-argon-high"),
-            CLI_USER_AGENT
-        );
-        assert_eq!(
-            user_agent_for_wire_model("gemini-9-flash-medium"),
-            IDE_USER_AGENT
-        );
         assert!(parse_available_models(&json!({"models": {"tab": {}}})).is_empty());
     }
 
     #[test]
+    fn available_models_include_tiered_ids_and_skip_disabled_placeholders() {
+        let body = json!({
+            "models": {
+                "gemini-4-argon-high": {"displayName": "Gemini 4 Argon High"},
+                "gemini-4-argon-disabled": {},
+                "gemini-4-hydrogen-high": {},
+                "gemini-3.8-flash-high": {},
+                "gemini-3.8-flash-disabled": {"disabled": true}
+            },
+            "tieredModelIds": {
+                "free": ["gemini-3.8-flash-high", "gemini-4-argon-disabled"],
+                "paid": ["gemini-4-hydrogen-high", "gemini-3.8-flash-disabled"]
+            }
+        });
+        assert_eq!(
+            parse_available_models(&body),
+            ["gemini-3.8-flash-high", "gemini-4-hydrogen-high"]
+        );
+    }
+
+    fn test_provider(store: Arc<SignatureStore>) -> AntigravityProvider {
+        AntigravityProvider { signatures: store }
+    }
+
+    #[test]
+    fn antigravity_moves_the_caller_system_prompt_into_the_first_user_turn() {
+        let store = Arc::new(SignatureStore::in_memory());
+        let provider = test_provider(store.clone());
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model": "antigravity/gemini-4-argon-high",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.274; cch=abc;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type": "text", "text": "Keep this line. Hermes and CLAUDE.md stay."}
+            ],
+            "messages": [{"role": "user", "content": "Hi"}]
+        }))
+        .unwrap();
+        let context = reply_signature_context(&provider.signatures, "gemini-4-argon-high", &body);
+        let envelope = build_antigravity_envelope(
+            &body,
+            "gemini-4-argon-high",
+            "project-1",
+            "-42",
+            context.as_ref(),
+        )
+        .unwrap();
+        let inner = &envelope["request"];
+        assert_eq!(
+            inner["systemInstruction"],
+            json!({"role": "user", "parts": [{"text": ANTIGRAVITY_SYSTEM_INSTRUCTION}]})
+        );
+        let first_parts = inner["contents"][0]["parts"].as_array().unwrap();
+        let instructions = first_parts[0]["text"].as_str().unwrap();
+        assert!(instructions.starts_with("<system-instructions>\n"));
+        assert!(instructions.ends_with("\n</system-instructions>"));
+        assert!(!instructions.contains("billing-header"));
+        assert!(
+            instructions.contains("You are the assistant, the vendor's official CLI for Claude.")
+        );
+        assert!(instructions.contains("Keep this line. the assistant and CLAUDE.md stay."));
+        assert_eq!(first_parts[1]["text"], "Hi");
+        assert_eq!(inner["sessionId"], "-42");
+    }
+
+    #[test]
+    fn antigravity_inserts_a_leading_user_turn_when_the_chat_does_not_start_with_user_text() {
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model": "antigravity/gemini-4-argon-high",
+            "system": "System prompt.",
+            "messages": [{"role": "assistant", "content": "Hello"}]
+        }))
+        .unwrap();
+        let envelope =
+            build_antigravity_envelope(&body, "gemini-4-argon-high", "project-1", "-42", None)
+                .unwrap();
+        let contents = envelope["request"]["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(
+            contents[0]["parts"][0]["text"],
+            "<system-instructions>\nSystem prompt.\n</system-instructions>"
+        );
+        assert_eq!(contents[1]["role"], "model");
+
+        let call_first: MessagesRequest = serde_json::from_value(json!({
+            "model": "antigravity/gemini-4-argon-high",
+            "system": "System prompt.",
+            "messages": [
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+            ]
+        }))
+        .unwrap();
+        let envelope = build_antigravity_envelope(
+            &call_first,
+            "gemini-4-argon-high",
+            "project-1",
+            "-42",
+            None,
+        )
+        .unwrap();
+        let contents = envelope["request"]["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 2);
+        assert_eq!(
+            contents[0]["parts"][0]["text"],
+            "<system-instructions>\nSystem prompt.\n</system-instructions>"
+        );
+        assert!(contents[1]["parts"][0].get("functionResponse").is_some());
+    }
+
+    #[test]
+    fn antigravity_session_id_falls_back_to_the_first_user_message() {
+        let auth = stored_auth("first");
+        let body = |messages: Value| -> MessagesRequest {
+            serde_json::from_value(json!({
+                "model": "antigravity/gemini-4-argon-high",
+                "messages": messages
+            }))
+            .unwrap()
+        };
+        let one = body(json!([{"role": "user", "content": "Hello there"}]));
+        let same =
+            body(json!([{"role": "user", "content": [{"type": "text", "text": "Hello there"}]}]));
+        let other = body(json!([{"role": "user", "content": "Different"}]));
+        let id = antigravity_session_id(None, &auth, &one);
+        assert_eq!(id, antigravity_session_id(None, &auth, &same));
+        assert_ne!(id, antigravity_session_id(None, &auth, &other));
+        assert_eq!(
+            antigravity_session_id(Some("abc"), &auth, &one),
+            antigravity_session_id(Some("abc"), &auth, &other)
+        );
+        // Different accounts give different ids for the same text.
+        let mut other_auth = auth.clone();
+        other_auth.email = Some("second@example.com".into());
+        assert_ne!(id, antigravity_session_id(None, &other_auth, &one));
+    }
+
+    #[test]
     fn resolve_wire_model_maps_effort_including_xhigh_and_max_to_high() {
+        let known: Vec<String> = [
+            "gemini-4-argon-medium",
+            "gemini-4-argon-high",
+            "gemini-4-argon-low",
+            "gemini-3.8-flash-high",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-low",
+            "claude-opus-5-5-low",
+            "claude-opus-5-5-medium",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "claude-sonnet-5-5-high",
+            "gpt-oss-120b-medium",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         for (model, effort, expected) in [
             ("antigravity/claude-opus-5-5", None, "claude-opus-5-5-high"),
             (
@@ -1708,15 +2048,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                wire_model(
-                    model,
-                    effort,
-                    &ANTIGRAVITY_FALLBACK_MODELS
-                        .iter()
-                        .map(|model| (*model).to_string())
-                        .collect::<Vec<_>>()
-                )
-                .as_deref(),
+                wire_model(model, effort, &known).as_deref(),
                 Some(expected),
                 "{model} ({effort:?})"
             );

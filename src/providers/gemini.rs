@@ -282,16 +282,17 @@ impl GeminiProvider {
         };
         capture_buffered_upstream(&ctx, &bytes, "json");
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let value = match google::accumulate_response("Gemini", &bytes, &message_id, requested) {
-            Ok(value) => value,
-            Err(err) => {
-                return upstream_error::translation_error(
-                    err,
-                    "Gemini response translation failed",
-                )
-                .response();
-            }
-        };
+        let value =
+            match google::accumulate_response("Gemini", &bytes, &message_id, requested, None) {
+                Ok(value) => value,
+                Err(err) => {
+                    return upstream_error::translation_error(
+                        err,
+                        "Gemini response translation failed",
+                    )
+                    .response();
+                }
+            };
         if let Some(traffic) = ctx.traffic.as_ref() {
             traffic.write_json("051-downstream-response", &value);
         }
@@ -398,12 +399,15 @@ impl Provider for GeminiProvider {
         let message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let stream = google::stream_body(
             upstream.into_stream(),
-            "Gemini",
-            message_id,
-            requested.to_string(),
-            ctx.monitor.clone(),
-            ctx.req_id.clone(),
-            ctx.traffic.clone(),
+            google::StreamInfo {
+                provider_name: "Gemini",
+                message_id,
+                requested_model: requested.to_string(),
+                signature_context: None,
+                monitor: ctx.monitor.clone(),
+                req_id: ctx.req_id.clone(),
+                traffic: ctx.traffic.clone(),
+            },
         );
         Ok(Generation {
             body: GenerationBody::LiveSse(stream),

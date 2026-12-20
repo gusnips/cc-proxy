@@ -355,7 +355,13 @@ impl OpenCodeProvider {
                     Err(error) => return map_error(error),
                 };
                 capture_buffered_upstream(&ctx, &bytes, "json");
-                match google::accumulate_response(self.label(), &bytes, &message_id, requested) {
+                match google::accumulate_response(
+                    self.label(),
+                    &bytes,
+                    &message_id,
+                    requested,
+                    None,
+                ) {
                     Ok(value) => value,
                     Err(error) => {
                         return upstream_error::translation_error(
@@ -582,12 +588,15 @@ impl Provider for OpenCodeProvider {
                     .map_err(opencode_provider_error)?;
                 google::stream_body(
                     upstream.into_stream(),
-                    self.label(),
-                    message_id,
-                    requested.to_string(),
-                    ctx.monitor.clone(),
-                    ctx.req_id.clone(),
-                    ctx.traffic.clone(),
+                    google::StreamInfo {
+                        provider_name: self.label(),
+                        message_id,
+                        requested_model: requested.to_string(),
+                        signature_context: None,
+                        monitor: ctx.monitor.clone(),
+                        req_id: ctx.req_id.clone(),
+                        traffic: ctx.traffic.clone(),
+                    },
                 )
             }
         };

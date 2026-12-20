@@ -5,6 +5,7 @@ pub mod copilot;
 pub mod cursor;
 pub mod custom;
 pub mod gemini;
+pub(crate) mod gemini_signatures;
 pub mod glm;
 pub mod grok;
 pub mod kimi;
