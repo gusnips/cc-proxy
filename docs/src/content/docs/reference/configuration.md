@@ -62,7 +62,7 @@ These settings configure the proxy process. Claude Code client settings such as 
   },
   "opencode": {
     "apiKey": "YOUR_OPENCODE_GO_API_KEY",
-    "baseUrl": "https://opencode.ai/zen/go/v1"
+    "baseUrl": "https://opencode.ai/inference/go/openai/v1"
   },
   "cursor": {
     "baseUrl": "https://api2.cursor.sh",
@@ -348,7 +348,7 @@ Proxy URLs may use `http`, `https`, `socks4`, `socks4a`, `socks5`, or `socks5h`.
 | ----------------------- | ------------------ | ------------------------------- | ---------------------------------------------------------------------------------------- |
 | `CCP_OPENCODE_API_KEY`  | `opencode.apiKey`  | unset                           | OpenCode Go API key; takes precedence over `OPENCODE_API_KEY` and config.                |
 | `OPENCODE_API_KEY`      | `opencode.apiKey`  | unset                           | Fallback API-key variable accepted by the proxy when the CCP-specific variable is unset. |
-| `CCP_OPENCODE_BASE_URL` | `opencode.baseUrl` | `https://opencode.ai/zen/go/v1` | Changes the OpenCode Go API base URL.                                                    |
+| `CCP_OPENCODE_BASE_URL` | `opencode.baseUrl` | `https://opencode.ai/inference/go/openai/v1` | Changes the OpenCode Go API base URL.                                                    |
 
 ## Cursor Agent
 

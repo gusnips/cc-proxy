@@ -164,9 +164,7 @@ pub fn prepare_request_with(
                 "tools".to_string(),
                 json!([{ "functionDeclarations": declarations }]),
             );
-            if gemini.is_some()
-                && let Some(config) = gemini_tool_config(body, &declared_names)
-            {
+            if let Some(config) = gemini_tool_config(body, &declared_names) {
                 payload.insert(
                     "toolConfig".to_string(),
                     json!({ "functionCallingConfig": config }),

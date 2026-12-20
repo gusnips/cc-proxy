@@ -58,12 +58,6 @@ pub const OPENCODE_ZEN: ChatUpstream = ChatUpstream {
     tool_names: &[],
 };
 
-/// OpenCode Zen after Claude Code's `Read` went out as OpenCode's `read`.
-pub const OPENCODE_ZEN_READ: ChatUpstream = ChatUpstream {
-    tool_names: &[("Read", "read")],
-    ..OPENCODE_ZEN
-};
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatRequest {
     pub model: String,

@@ -157,7 +157,7 @@ static CONFIG_KEYS: &[ConfigKey] = &[
         path: "opencode.baseUrl",
         kind: ConfigKind::Str,
         env: &["CCP_OPENCODE_BASE_URL"],
-        default: Some("https://opencode.ai/zen/go/v1"),
+        default: Some("https://opencode.ai/inference/go/openai/v1"),
         blurb: "OpenCode Go API base URL",
     },
     ConfigKey {
@@ -165,7 +165,7 @@ static CONFIG_KEYS: &[ConfigKey] = &[
         path: "opencodeZen.baseUrl",
         kind: ConfigKind::Str,
         env: &["CCP_OPENCODE_ZEN_BASE_URL"],
-        default: Some("https://opencode.ai/zen/v1"),
+        default: Some("https://opencode.ai/inference/openai/v1"),
         blurb: "OpenCode Zen API base URL",
     },
     ConfigKey {

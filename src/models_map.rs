@@ -177,22 +177,23 @@ const LIST_UPKEEP_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Keeps the saved model lists current while the proxy runs, so a model a
 /// provider launches today shows up without anyone running `models refresh`.
-/// It asks each signed-in provider a minute after the proxy starts and then
-/// every 6 hours. A plain thread, because some refreshes block on their own
-/// runtime.
+/// It asks each signed-in provider (and OpenCode Zen, whose catalog is public,
+/// even without an account) a minute after the proxy starts and then every 6
+/// hours. A plain thread, because some refreshes block on their own runtime.
 // ponytail: the 6 hours count awake time only (a sleeping laptop does not
 // advance the clock), and a provider you added is not refreshed, because its
 // list lives in config.json, which this job should not rewrite on its own.
 pub(crate) fn spawn_list_upkeep(registry: Arc<Registry>) {
-    let signed_in = move |provider: &str| {
-        registry
-            .provider(provider)
-            .is_some_and(|handler| handler.cli().auth_state() != AuthState::Missing)
+    let should_refresh = move |provider: &str| {
+        provider == "opencode-zen"
+            || registry
+                .provider(provider)
+                .is_some_and(|handler| handler.cli().auth_state() != AuthState::Missing)
     };
     let job = move || {
         std::thread::sleep(LIST_UPKEEP_FIRST);
         loop {
-            if refresh_lists(&signed_in, refresh_provider) {
+            if refresh_lists(&should_refresh, refresh_provider) {
                 crate::route::refresh_model_labels();
             }
             std::thread::sleep(LIST_UPKEEP_EVERY);

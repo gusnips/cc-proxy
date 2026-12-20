@@ -82,7 +82,7 @@ This asks the provider which models your account can use, saves the list and upd
 
 Use `cc-proxy models refresh all` to refresh Codex, OpenAI API, Claude, Anthropic, Antigravity, GitHub Copilot, Gemini, OpenCode Go, OpenCode Zen and providers you added. Providers that need sign-in are skipped until you sign in. Each failed refresh keeps its saved list; the command continues with the others and exits with an error if any refresh failed.
 
-A running proxy does this by itself for the providers you are signed in to, a minute after it starts and then every 6 hours. A failed refresh keeps the saved list and logs `models_refresh_failed` in `proxy.log`. Providers you added are not refreshed this way: their list lives in `config.json`, so refresh them with the command above.
+A running proxy does this by itself for the providers you are signed in to, plus OpenCode Zen whose catalog is public, a minute after it starts and then every 6 hours. A failed refresh keeps the saved list and logs `models_refresh_failed` in `proxy.log`. Providers you added are not refreshed this way: their list lives in `config.json`, so refresh them with the command above.
 
 Successful refreshes replace the saved list, so retired models drop off it. The built-in lists are fallbacks until a live list has been saved. Codex also keeps its built-in models listed. Your chosen tier mappings stay unchanged, so a name you chose keeps its model even when a newer one is listed. Choose again with `cc-proxy models choose`, or run `cc-proxy models reset <name>` to let cc-proxy pick. Automatic defaults use the refreshed catalog on the next request.
 
