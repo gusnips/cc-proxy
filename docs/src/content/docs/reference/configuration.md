@@ -361,7 +361,9 @@ Proxy URLs may use `http`, `https`, `socks4`, `socks4a`, `socks5`, or `socks5h`.
 
 A Console API key saved in `opencodeZen.apiKey` moves into the saved accounts on
 first use. `cc-proxy login opencode-zen` stores new Console accounts or API keys
-under the provider's account store instead.
+under the provider's account store instead. Free models work without signing in.
+With an account, free calls try its key first and fall back to the public
+credential if that key is refused.
 
 ## Cursor Agent
 

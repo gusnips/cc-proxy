@@ -1,3 +1,4 @@
+mod bun_tls;
 pub mod chat;
 pub mod client;
 pub mod google;
@@ -144,8 +145,9 @@ impl OpenCodeProvider {
 
     /// OpenCode Zen's free models accept the selected account's key (using its
     /// own free quota) and retry as the public credential when the key is
-    /// stale. Other calls carry the selected account's key, so switching
-    /// accounts switches the key.
+    /// stale. They also use Bun's TLS fingerprint, which Zen's free gate
+    /// requires, and work without a sign-in. Other calls carry the selected
+    /// account's key, so switching accounts switches the key.
     async fn client_for(
         &self,
         model_id: &str,
@@ -156,6 +158,7 @@ impl OpenCodeProvider {
             if self.pinned_client {
                 return Ok(Arc::new(client.with_anonymous_fallback()));
             }
+            let client = client.with_bun_tls();
             return match zen::access_token(account).await {
                 Ok(Some(token)) if token != "public" => Ok(Arc::new(
                     client.with_key(Some(token)).with_anonymous_fallback(),
@@ -641,6 +644,7 @@ impl Provider for OpenCodeProvider {
                     upstream,
                     message_id,
                     requested.to_string(),
+                    ctx.account.as_deref(),
                     ctx.monitor.clone(),
                     ctx.req_id.clone(),
                     ctx.traffic.clone(),

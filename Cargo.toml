@@ -1,6 +1,6 @@
 [package]
 name = "cc-proxy"
-version = "0.4.25"
+version = "0.4.26"
 description = "Anthropic-compatible proxy for Claude Code provider backends"
 edition = "2024"
 authors = ["Claude Code Proxy contributors"]
@@ -39,7 +39,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 webpki-roots = "1"
-hyper-util = { version = "0.1", features = ["client-proxy"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
+boring = "5.7.2"
+hyper-boring = "5.7.2"
 url = "2"
 prost = "0.13"
 flate2 = "1.0"

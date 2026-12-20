@@ -61,6 +61,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install NASM for BoringSSL
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "${env:ProgramFiles}\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+      - name: Point bindgen at Windows LLVM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvm = "${env:ProgramFiles}\LLVM\bin"
+          if (Test-Path "$llvm\libclang.dll") {
+            "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
       - name: Build
         run: |
           cargo build --release --locked --target ${{ matrix.target }}
