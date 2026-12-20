@@ -499,10 +499,10 @@ mod tests {
                 "{model}"
             );
         }
-        // IDs the OpenCode Go catalog resells still match the loop first.
+        // Qualified OpenCode Go IDs always reach the aggregator.
         assert_eq!(
             registry
-                .provider_for_model("kimi-k2.7-code")
+                .provider_for_model("opencode-go/kimi-k2.7-code")
                 .unwrap()
                 .name(),
             "opencode"
@@ -530,29 +530,7 @@ mod tests {
         let registry = Registry::new();
         assert_eq!(
             registry
-                .provider_for_model("kimi-k2.7-code")
-                .unwrap()
-                .name(),
-            "opencode"
-        );
-        assert_eq!(
-            registry
                 .provider_for_model("opencode-go/kimi-k2.6")
-                .unwrap()
-                .name(),
-            "opencode"
-        );
-        // Refreshed catalog entries behave the same way.
-        assert_eq!(
-            registry
-                .provider_for_model("deepseek-v4.1-flash")
-                .unwrap()
-                .name(),
-            "opencode"
-        );
-        assert_eq!(
-            registry
-                .provider_for_model("space-bunny-free")
                 .unwrap()
                 .name(),
             "opencode"
@@ -600,47 +578,6 @@ mod tests {
         }
         // Bare unknown IDs still have no provider.
         assert!(registry.provider_for_model("some-future-model").is_none());
-    }
-
-    #[test]
-    fn opencode_lists_only_unconflicted_bare_ids() {
-        let registry = Registry::new();
-        let models = registry.supported_models_for("opencode");
-        for id in [
-            "gpt-5.6-luna",
-            "gpt-6-luna",
-            "grok-4.5",
-            "grok-4.6",
-            "grok-4.7",
-            "kimi-k3",
-            "kimi-k2.6",
-        ] {
-            assert!(
-                !models.iter().any(|model| model == id),
-                "bare {id} must stay with its native provider"
-            );
-            assert!(
-                models
-                    .iter()
-                    .any(|model| model == &format!("opencode-go/{id}")),
-                "qualified opencode-go/{id} must stay listed"
-            );
-        }
-        for id in ["glm-5.1", "deepseek-v4.1-flash", "space-bunny-free"] {
-            assert!(models.iter().any(|model| model == id));
-            assert!(
-                models
-                    .iter()
-                    .any(|model| model == &format!("opencode-go/{id}"))
-            );
-        }
-        // glm-5.2 is owned bare by the native GLM provider; only the
-        // qualified form selects the OpenCode Go version.
-        assert!(
-            !models.iter().any(|model| model == "glm-5.2"),
-            "bare glm-5.2 must stay with its native provider"
-        );
-        assert!(models.iter().any(|model| model == "opencode-go/glm-5.2"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::identity;
 use super::model::EndpointKind;
 use crate::traffic::TrafficCapture;
 
@@ -14,38 +15,15 @@ const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_USAGE_RESPONSE_BYTES: usize = 64 * 1024;
 const USAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("cc-proxy/", env!("CARGO_PKG_VERSION"));
-const OPENCODE_CLI_USER_AGENT: &str = "opencode/latest/2.0.32/cli";
-
-/// Deterministically turns any conversation session ID into OpenCode's
-/// `ses_<12 hex><14 base62>` identifier shape (`packages/schema/src/session-id.ts`).
-pub fn forge_opencode_session_id(session_id: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
-    if let Some(existing) = session_id.filter(|s| s.starts_with("ses_") && s.len() == 30) {
-        return existing.to_string();
-    }
-    let seed = session_id
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut hex_part = String::with_capacity(12);
-    for b in &digest[..6] {
-        hex_part.push_str(&format!("{b:02x}"));
-    }
-    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let mut tail = String::with_capacity(14);
-    for b in &digest[6..20] {
-        tail.push(BASE62[(*b as usize) % 62] as char);
-    }
-    format!("ses_{hex_part}{tail}")
-}
 
 pub struct OpenCodeClient {
     client: Arc<reqwest::Client>,
     base_url: reqwest::Url,
     /// Asked on every request, so a provider that reads config.json here
     /// picks up a key saved while the proxy runs.
-    api_key: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    api_key: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// On a 401, retry once with `Bearer public` for Zen's free shelf.
+    anonymous_fallback: bool,
 }
 
 pub struct OpenCodeResponse {
@@ -153,10 +131,22 @@ impl OpenCodeClient {
         Self::with_key_source(base_url, move || api_key.clone())
     }
 
-    /// This client, sending no key. OpenCode Zen's free tier needs none and
-    /// refuses a stale one with "Invalid credential".
+    /// This client, sending the public anonymous credential. OpenCode Zen's
+    /// free tier takes `Bearer public` and refuses a stale key. Anonymous free
+    /// access also needs Bun's fetch TLS fingerprint; reqwest/rustls is
+    /// answered 429 before the body is read, while a keyed call works.
     pub fn anonymous(&self) -> Self {
-        self.with_key(None)
+        self.with_key(Some("public".to_string()))
+    }
+
+    /// This client, retrying once as `Bearer public` if a keyed call gets 401.
+    pub fn with_anonymous_fallback(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            anonymous_fallback: true,
+        }
     }
 
     /// This client, sending `api_key` on every request instead of whatever
@@ -165,7 +155,8 @@ impl OpenCodeClient {
         Self {
             client: self.client.clone(),
             base_url: self.base_url.clone(),
-            api_key: Box::new(move || api_key.clone()),
+            api_key: Arc::new(move || api_key.clone()),
+            anonymous_fallback: self.anonymous_fallback,
         }
     }
 
@@ -188,7 +179,8 @@ impl OpenCodeClient {
         Ok(Self {
             client: CLIENT.clone(),
             base_url,
-            api_key: Box::new(api_key),
+            api_key: Arc::new(api_key),
+            anonymous_fallback: false,
         })
     }
 
@@ -249,19 +241,23 @@ impl OpenCodeClient {
             }
         }
         let url = self.endpoint_url(endpoint);
-        let accept = if stream {
+        let zen = provider_slug == "opencode-zen";
+        // The OpenCode CLI sends `accept: */*` on every call; the free-tier
+        // gate reads that header set.
+        let accept = if zen {
+            "*/*"
+        } else if stream {
             "text/event-stream"
         } else {
             "application/json"
         };
-
-        let session_header_value = if provider_slug == "opencode-zen" {
-            forge_opencode_session_id(session_id)
-        } else {
-            session_id
+        let zen_identity = zen.then(|| identity::zen_session(session_id));
+        let session_header_value = match &zen_identity {
+            Some(identity) => identity.id.clone(),
+            None => session_id
                 .filter(|value| http::HeaderValue::from_str(value).is_ok())
                 .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         };
 
         if let Some(capture) = traffic.as_ref() {
@@ -299,14 +295,17 @@ impl OpenCodeClient {
         if provider_slug.starts_with("opencode") {
             request = request.header("x-opencode-session", &session_header_value);
         }
-        if provider_slug == "opencode-zen" {
+        if let Some(identity) = &zen_identity {
             request = request
-                .header(http::header::USER_AGENT, OPENCODE_CLI_USER_AGENT)
+                .header(http::header::USER_AGENT, identity::user_agent().await)
                 .header("x-opencode-session-id", &session_header_value)
                 .header("x-session-affinity", &session_header_value)
                 .header("x-session-id", &session_header_value)
-                .header("x-opencode-project", "global")
+                .header("x-opencode-project", &identity.project)
                 .header("x-opencode-client", "cli");
+            for (name, value) in identity::trace_headers() {
+                request = request.header(name, value);
+            }
         }
         match endpoint {
             EndpointKind::ChatCompletions | EndpointKind::Responses => {
@@ -322,6 +321,10 @@ impl OpenCodeClient {
                 }
                 if let Some(api_key) = api_key {
                     request = request.header("x-api-key", api_key);
+                    if zen && api_key == "public" {
+                        request = request
+                            .header(http::header::AUTHORIZATION, format!("Bearer {api_key}"));
+                    }
                 }
             }
             EndpointKind::Google => {
@@ -332,12 +335,67 @@ impl OpenCodeClient {
                 }
             }
         }
+        let retry = if self.can_fallback_anonymous(api_key) {
+            request.try_clone()
+        } else {
+            None
+        };
         let response = request.send().await.map_err(|_| OpenCodeError {
             status: StatusCode::BAD_GATEWAY,
             retry_after: None,
             body: None,
             message: format!("{provider_label} upstream request failed"),
         })?;
+        let response = if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(retry) = retry
+        {
+            let mut retry = retry.build().map_err(|_| OpenCodeError {
+                status: StatusCode::BAD_GATEWAY,
+                retry_after: None,
+                body: None,
+                message: format!("{provider_label} upstream request failed"),
+            })?;
+            let headers = retry.headers_mut();
+            match endpoint {
+                EndpointKind::ChatCompletions | EndpointKind::Responses => {
+                    headers.insert(
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer public"),
+                    );
+                }
+                EndpointKind::Messages => {
+                    headers.insert(
+                        http::HeaderName::from_static("x-api-key"),
+                        http::HeaderValue::from_static("public"),
+                    );
+                    headers.insert(
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer public"),
+                    );
+                }
+                EndpointKind::Google => {
+                    headers.insert(
+                        http::HeaderName::from_static("x-goog-api-key"),
+                        http::HeaderValue::from_static("public"),
+                    );
+                    headers.insert(
+                        http::header::AUTHORIZATION,
+                        http::HeaderValue::from_static("Bearer public"),
+                    );
+                }
+            }
+            self.client
+                .execute(retry)
+                .await
+                .map_err(|_| OpenCodeError {
+                    status: StatusCode::BAD_GATEWAY,
+                    retry_after: None,
+                    body: None,
+                    message: format!("{provider_label} upstream request failed"),
+                })?
+        } else {
+            response
+        };
 
         if let Some(capture) = traffic.as_ref() {
             capture.write_json(
@@ -411,6 +469,10 @@ impl OpenCodeClient {
         (self.api_key)().filter(|key| !key.is_empty())
     }
 
+    fn can_fallback_anonymous(&self, api_key: Option<&str>) -> bool {
+        self.anonymous_fallback && api_key.is_some_and(|key| key != "public")
+    }
+
     fn required_key(
         &self,
         provider_slug: &str,
@@ -426,8 +488,39 @@ impl OpenCodeClient {
         })
     }
 
+    /// The OpenCode inference root when this client points at the real
+    /// service: `/inference` for Zen, `/inference/go` for Go. Each endpoint
+    /// family lives on its own path under it (`openai`, `anthropic`, `google`).
+    fn family_root(&self) -> Option<&'static str> {
+        let url = &self.base_url;
+        if !url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("opencode.ai"))
+        {
+            return None;
+        }
+        let path = url.path();
+        if path.starts_with("/inference/go") || path.starts_with("/zen/go") {
+            Some("/inference/go")
+        } else if path.starts_with("/inference") || path.starts_with("/zen") {
+            Some("/inference")
+        } else {
+            None
+        }
+    }
+
     fn endpoint_url(&self, endpoint: EndpointKind) -> reqwest::Url {
         let mut url = self.base_url.clone();
+        if let Some(root) = self.family_root() {
+            let path = match endpoint {
+                EndpointKind::ChatCompletions => format!("{root}/openai/v1/chat/completions"),
+                EndpointKind::Messages => format!("{root}/anthropic/v1/messages"),
+                EndpointKind::Responses => format!("{root}/openai/v1/responses"),
+                EndpointKind::Google => format!("{root}/google/v1beta/models"),
+            };
+            url.set_path(&path);
+            return url;
+        }
         let base_path = url.path().trim_end_matches('/');
         let new_path = match endpoint {
             EndpointKind::ChatCompletions => {
@@ -471,7 +564,9 @@ impl OpenCodeClient {
         } else {
             "generateContent"
         };
-        let path = if base_path.ends_with("/zen/v1") || base_path.ends_with("/v1beta") {
+        let path = if let Some(root) = self.family_root() {
+            format!("{root}/google/v1beta/models/{model_id}:{action}")
+        } else if base_path.ends_with("/zen/v1") || base_path.ends_with("/v1beta") {
             format!("{base_path}/models/{model_id}:{action}")
         } else if base_path.ends_with("/zen/go/v1") {
             let prefix = base_path.trim_end_matches("/zen/go/v1");
@@ -508,18 +603,21 @@ impl OpenCodeClient {
         };
         let api_key = api_key.as_deref();
         let url = self.google_url(model_id, stream);
-        let accept = if stream {
+        let zen = provider_slug == "opencode-zen";
+        let accept = if zen {
+            "*/*"
+        } else if stream {
             "text/event-stream"
         } else {
             "application/json"
         };
-        let session_header_value = if provider_slug == "opencode-zen" {
-            forge_opencode_session_id(session_id)
-        } else {
-            session_id
+        let zen_identity = zen.then(|| identity::zen_session(session_id));
+        let session_header_value = match &zen_identity {
+            Some(identity) => identity.id.clone(),
+            None => session_id
                 .filter(|value| http::HeaderValue::from_str(value).is_ok())
                 .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         };
 
         if let Some(capture) = traffic.as_ref() {
@@ -551,28 +649,70 @@ impl OpenCodeClient {
         if provider_slug.starts_with("opencode") {
             request = request.header("x-opencode-session", &session_header_value);
         }
-        if provider_slug == "opencode-zen" {
+        if let Some(identity) = &zen_identity {
             request = request
-                .header(http::header::USER_AGENT, OPENCODE_CLI_USER_AGENT)
+                .header(http::header::USER_AGENT, identity::user_agent().await)
                 .header("x-opencode-session-id", &session_header_value)
                 .header("x-session-affinity", &session_header_value)
                 .header("x-session-id", &session_header_value)
-                .header("x-opencode-project", "global")
+                .header("x-opencode-project", &identity.project)
                 .header("x-opencode-client", "cli");
+            for (name, value) in identity::trace_headers() {
+                request = request.header(name, value);
+            }
         }
         if let Some(api_key) = api_key {
             if bearer_only || provider_slug == "opencode" {
                 request = request.header(http::header::AUTHORIZATION, format!("Bearer {api_key}"));
             } else {
                 request = request.header("x-goog-api-key", api_key);
+                if zen && api_key == "public" {
+                    request =
+                        request.header(http::header::AUTHORIZATION, format!("Bearer {api_key}"));
+                }
             }
         }
+        let retry = if self.can_fallback_anonymous(api_key) {
+            request.try_clone()
+        } else {
+            None
+        };
         let response = request.send().await.map_err(|err| OpenCodeError {
             status: StatusCode::BAD_GATEWAY,
             retry_after: None,
             body: None,
             message: format!("{provider_label} upstream request failed: {err}"),
         })?;
+        let response = if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(retry) = retry
+        {
+            let mut retry = retry.build().map_err(|err| OpenCodeError {
+                status: StatusCode::BAD_GATEWAY,
+                retry_after: None,
+                body: None,
+                message: format!("{provider_label} upstream request failed: {err}"),
+            })?;
+            let headers = retry.headers_mut();
+            headers.insert(
+                http::HeaderName::from_static("x-goog-api-key"),
+                http::HeaderValue::from_static("public"),
+            );
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer public"),
+            );
+            self.client
+                .execute(retry)
+                .await
+                .map_err(|err| OpenCodeError {
+                    status: StatusCode::BAD_GATEWAY,
+                    retry_after: None,
+                    body: None,
+                    message: format!("{provider_label} upstream request failed: {err}"),
+                })?
+        } else {
+            response
+        };
 
         if let Some(capture) = traffic.as_ref() {
             capture.write_json(
@@ -592,6 +732,10 @@ impl OpenCodeClient {
 
     fn usage_url(&self) -> reqwest::Url {
         let mut url = self.base_url.clone();
+        if self.family_root() == Some("/inference/go") {
+            url.set_path("/zen/go/v1/usage");
+            return url;
+        }
         let base_path = url.path().trim_end_matches('/');
         url.set_path(&format!("{base_path}/usage"));
         url
@@ -741,27 +885,62 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_urls_preserve_go_base_path() {
-        let client = OpenCodeClient::new(
-            "https://opencode.ai/zen/go/v1/".to_string(),
+    fn opencode_bases_use_the_inference_family_paths() {
+        let go = OpenCodeClient::new(
+            "https://opencode.ai/inference/go/openai/v1".to_string(),
             Some("test".to_string()),
         )
         .unwrap();
         assert_eq!(
-            client.endpoint_url(EndpointKind::ChatCompletions).as_str(),
-            "https://opencode.ai/zen/go/v1/chat/completions"
+            go.endpoint_url(EndpointKind::ChatCompletions).as_str(),
+            "https://opencode.ai/inference/go/openai/v1/chat/completions"
         );
         assert_eq!(
-            client.endpoint_url(EndpointKind::Messages).as_str(),
-            "https://opencode.ai/zen/go/v1/messages"
+            go.endpoint_url(EndpointKind::Messages).as_str(),
+            "https://opencode.ai/inference/go/anthropic/v1/messages"
         );
         assert_eq!(
-            client.endpoint_url(EndpointKind::Responses).as_str(),
-            "https://opencode.ai/zen/go/v1/responses"
+            go.endpoint_url(EndpointKind::Responses).as_str(),
+            "https://opencode.ai/inference/go/openai/v1/responses"
         );
         assert_eq!(
-            client.usage_url().as_str(),
+            go.google_url("gemini-4-argon", false).as_str(),
+            "https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon:generateContent"
+        );
+        assert_eq!(
+            go.usage_url().as_str(),
             "https://opencode.ai/zen/go/v1/usage"
+        );
+
+        let zen = OpenCodeClient::new(
+            "https://opencode.ai/inference/openai/v1".to_string(),
+            Some("test".to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            zen.endpoint_url(EndpointKind::ChatCompletions).as_str(),
+            "https://opencode.ai/inference/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            zen.endpoint_url(EndpointKind::Messages).as_str(),
+            "https://opencode.ai/inference/anthropic/v1/messages"
+        );
+        assert_eq!(
+            zen.endpoint_url(EndpointKind::Responses).as_str(),
+            "https://opencode.ai/inference/openai/v1/responses"
+        );
+        assert_eq!(
+            zen.google_url("gemini-4-argon", true).as_str(),
+            "https://opencode.ai/inference/google/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse"
+        );
+
+        // A local mock keeps its configured path prefix.
+        let custom =
+            OpenCodeClient::new("http://127.0.0.1:9/v1".to_string(), Some("k".to_string()))
+                .unwrap();
+        assert_eq!(
+            custom.endpoint_url(EndpointKind::ChatCompletions).as_str(),
+            "http://127.0.0.1:9/v1/chat/completions"
         );
     }
 

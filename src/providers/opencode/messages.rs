@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 
 use crate::anthropic::schema::MessagesRequest;
-use crate::anthropic::sse::encode_sse_event;
+use crate::anthropic::sse::{encode_sse_event, parse_sse_events};
 use crate::monitor::{MonitorHandle, UsageObservation};
 use crate::providers::grok::translate::stream::SseDecoder;
 use crate::providers::upstream_error;
@@ -29,6 +30,182 @@ pub fn prepare_request(
         translated["thinking"] = serde_json::json!({"type": "adaptive"});
     }
     Ok(translated)
+}
+
+/// Collects an Anthropic Messages SSE stream into the non-streaming message
+/// object. Some providers require the upstream call to stream even when the
+/// caller asked for one JSON reply.
+pub fn accumulate_response(bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && value.is_object()
+    {
+        return Ok(value);
+    }
+    let mut message: Option<serde_json::Value> = None;
+    let mut partial_inputs: HashMap<usize, String> = HashMap::new();
+    for event in parse_sse_events(bytes) {
+        let data = event.data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(data)?;
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("message_start") => {
+                message = Some(
+                    value
+                        .get("message")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                );
+            }
+            Some("content_block_start") => {
+                let block = value
+                    .get("content_block")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let index = value
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let message = message.get_or_insert_with(|| serde_json::json!({}));
+                let content = content_array(message);
+                let index = index as usize;
+                if index < content.len() {
+                    content[index] = block;
+                } else {
+                    content.push(block);
+                }
+            }
+            Some("content_block_delta") => {
+                let Some(message) = message.as_mut() else {
+                    continue;
+                };
+                let index = value
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let Some(block) = content_array(message).get_mut(index) else {
+                    continue;
+                };
+                let Some(delta) = value.get("delta") else {
+                    continue;
+                };
+                match delta.get("type").and_then(serde_json::Value::as_str) {
+                    Some("text_delta") => {
+                        append_string(block, "text", delta.get("text"));
+                    }
+                    Some("thinking_delta") => {
+                        append_string(block, "thinking", delta.get("thinking"));
+                    }
+                    Some("signature_delta") => {
+                        append_string(block, "signature", delta.get("signature"));
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) = delta
+                            .get("partial_json")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            partial_inputs.entry(index).or_default().push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("content_block_stop") => {
+                let Some(message) = message.as_mut() else {
+                    continue;
+                };
+                let index = value
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let Some(text) = partial_inputs.remove(&index) else {
+                    continue;
+                };
+                let input: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(block) = content_array(message).get_mut(index) {
+                    block["input"] = input;
+                }
+            }
+            Some("message_delta") => {
+                let Some(message) = message.as_mut() else {
+                    continue;
+                };
+                if let Some(delta) = value.get("delta") {
+                    for field in ["stop_reason", "stop_sequence"] {
+                        if let Some(field_value) = delta.get(field) {
+                            message[field] = field_value.clone();
+                        }
+                    }
+                }
+                if let Some(usage) = value.get("usage").and_then(serde_json::Value::as_object) {
+                    if !message
+                        .get("usage")
+                        .is_some_and(serde_json::Value::is_object)
+                    {
+                        message["usage"] = serde_json::json!({});
+                    }
+                    if let Some(target) = message
+                        .get_mut("usage")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        for (key, field_value) in usage {
+                            target.insert(key.clone(), field_value.clone());
+                        }
+                    }
+                }
+            }
+            Some("error") => {
+                let detail = value
+                    .pointer("/error/message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("upstream error");
+                anyhow::bail!("{detail}");
+            }
+            _ => {}
+        }
+    }
+    let mut message =
+        message.ok_or_else(|| anyhow::anyhow!("stream ended without message_start"))?;
+    if !message
+        .get("content")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        message["content"] = serde_json::json!([]);
+    }
+    if let Some(role) = message.get_mut("role")
+        && !role.is_string()
+    {
+        *role = serde_json::json!("assistant");
+    }
+    if message.get("role").is_none() {
+        message["role"] = serde_json::json!("assistant");
+    }
+    Ok(message)
+}
+
+fn content_array(message: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
+    if !message
+        .get("content")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        message["content"] = serde_json::json!([]);
+    }
+    message["content"]
+        .as_array_mut()
+        .expect("content was just made an array")
+}
+
+fn append_string(block: &mut serde_json::Value, field: &str, addition: Option<&serde_json::Value>) {
+    let Some(text) = addition.and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let existing = block
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    block[field] = serde_json::Value::String(format!("{existing}{text}"));
 }
 
 /// Passes an upstream that already speaks Anthropic Messages SSE through to
@@ -436,6 +613,40 @@ mod tests {
             String::from_utf8_lossy(&output)
                 .contains("OpenCode Go sent a stream cc-proxy could not read.")
         );
+    }
+
+    #[test]
+    fn accumulate_response_collects_sse_blocks_and_usage() {
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"a\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let message = accumulate_response(stream.as_bytes()).unwrap();
+        assert_eq!(message["content"][0]["text"], "hi");
+        assert_eq!(message["content"][1]["name"], "Read");
+        assert_eq!(
+            message["content"][1]["input"],
+            serde_json::json!({"file_path": "a"})
+        );
+        assert_eq!(message["stop_reason"], "tool_use");
+        assert_eq!(message["usage"]["input_tokens"], 5);
+        assert_eq!(message["usage"]["output_tokens"], 3);
     }
 
     #[tokio::test]

@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "cc-proxy"
-version = "0.4.24"
+version = "0.4.25"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -311,6 +311,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tar",
  "tempfile",

@@ -42,6 +42,20 @@ impl SseDecoder {
         }
     }
 
+    /// Treats whatever is buffered at end of stream as a final event, even
+    /// without the trailing blank line some servers omit.
+    pub fn finish_events(&mut self) -> anyhow::Result<Vec<SseEvent>> {
+        let mut events = Vec::new();
+        if !self.frame.is_empty() {
+            if let Some(event) = parse_frame(&self.frame)? {
+                events.push(event);
+            }
+            self.frame.clear();
+            self.line_start = 0;
+        }
+        Ok(events)
+    }
+
     fn push_byte(&mut self, byte: u8) -> anyhow::Result<()> {
         if self.frame.len() >= MAX_SSE_FRAME_BYTES {
             anyhow::bail!("Grok SSE frame exceeds the size limit");

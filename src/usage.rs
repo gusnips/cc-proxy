@@ -1154,11 +1154,11 @@ async fn kimi(client: &reqwest::Client, id: &str) -> Result<PlanUsage, Failure> 
 }
 
 async fn antigravity(client: &reqwest::Client, id: &str) -> Result<PlanUsage, Failure> {
-    use crate::providers::antigravity::{IDE_USER_AGENT, load_valid_auth, quota_request};
+    use crate::providers::antigravity::{load_valid_auth, quota_request};
     let auth = load_valid_auth(Some(id))
         .await
         .map_err(|_| Failure::SignInUnusable)?;
-    let body = read_json(quota_request(client, &auth, IDE_USER_AGENT)).await?;
+    let body = read_json(quota_request(client, &auth)).await?;
     Ok(parse_antigravity(&body, auth.plan))
 }
 

@@ -709,7 +709,8 @@ fn resolve_opencode_config(
                 .filter(|value| !value.is_empty())
                 .cloned()
         })
-        .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
+        .map(|value| normalize_opencode_base_url(&value, true))
+        .unwrap_or_else(|| OPENCODE_GO_BASE_URL.to_string());
 
     ResolvedOpenCodeConfig {
         api_key,
@@ -819,6 +820,42 @@ pub fn opencode_base_url() -> String {
     resolve_opencode_config(&env, &paths::config_dir()).base_url
 }
 
+const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+const OPENCODE_ZEN_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
+
+/// OpenCode 2 moved agent traffic to the `/inference/.../openai/v1` bases and
+/// gates the old `/zen/...` ones. A saved or exported legacy base is upgraded
+/// in place; any other custom base (a local mock, a self-hosted relay) is kept.
+fn normalize_opencode_base_url(value: &str, go: bool) -> String {
+    let trimmed = value.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let default = if go {
+        OPENCODE_GO_BASE_URL
+    } else {
+        OPENCODE_ZEN_BASE_URL
+    };
+    let legacy: &[&str] = if go {
+        &[
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/zen/go",
+            "https://opencode.ai/inference/go/v1",
+            "https://opencode.ai/inference/go",
+        ]
+    } else {
+        &[
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/zen",
+            "https://opencode.ai/inference/v1",
+            "https://opencode.ai/inference",
+        ]
+    };
+    if trimmed.is_empty() || legacy.contains(&lower.as_str()) {
+        default.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 /// The environment variable that pins the Zen credential, if one is set.
 pub fn opencode_zen_env_key_source() -> Option<&'static str> {
     let env: HashMap<_, _> = std::env::vars().collect();
@@ -870,13 +907,14 @@ pub fn opencode_zen_base_url() -> String {
         .get("CCP_OPENCODE_ZEN_BASE_URL")
         .filter(|v| !v.trim().is_empty())
     {
-        return v.clone();
+        return normalize_opencode_base_url(v, false);
     }
     read_file_config(&paths::config_dir())
         .and_then(|f| f.opencode_zen)
         .and_then(|c| c.base_url)
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "https://opencode.ai/zen/v1".to_string())
+        .map(|v| normalize_opencode_base_url(&v, false))
+        .unwrap_or_else(|| OPENCODE_ZEN_BASE_URL.to_string())
 }
 
 pub fn save_opencode_zen_api_key(key: &str) -> anyhow::Result<PathBuf> {
@@ -1872,6 +1910,39 @@ mod tests {
         assert_eq!(resolved.api_key.as_deref(), Some("ccp-key"));
         assert_eq!(resolved.api_key_source, Some("CCP_OPENCODE_API_KEY"));
         assert_eq!(resolved.base_url, "https://env.example/v1");
+    }
+
+    #[test]
+    fn opencode_legacy_bases_normalize_to_the_v2_inference_roots() {
+        for legacy in [
+            "https://opencode.ai/zen/go/v1",
+            "https://opencode.ai/zen/go/",
+            "https://opencode.ai/inference/go/v1",
+            "https://OPENCODE.AI/inference/go",
+        ] {
+            assert_eq!(
+                normalize_opencode_base_url(legacy, true),
+                OPENCODE_GO_BASE_URL,
+                "{legacy}"
+            );
+        }
+        for legacy in [
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/zen",
+            "https://opencode.ai/inference/v1",
+            "https://opencode.ai/inference/",
+        ] {
+            assert_eq!(
+                normalize_opencode_base_url(legacy, false),
+                OPENCODE_ZEN_BASE_URL,
+                "{legacy}"
+            );
+        }
+        assert_eq!(
+            normalize_opencode_base_url("http://127.0.0.1:9000/zen/v1", false),
+            "http://127.0.0.1:9000/zen/v1"
+        );
+        assert_eq!(normalize_opencode_base_url("", true), OPENCODE_GO_BASE_URL);
     }
 
     #[test]

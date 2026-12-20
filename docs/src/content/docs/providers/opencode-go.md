@@ -3,11 +3,11 @@ title: OpenCode Go
 description: Configure an OpenCode Go API key, account usage, model routing, streaming, tools, and provider overrides.
 ---
 
-OpenCode Go uses the API at `https://opencode.ai/zen/go/v1`. Its catalog spans
-OpenAI-compatible chat completions, Anthropic-compatible messages, and OpenAI
-Responses; the proxy selects the wire protocol for each registered model. Each
-mapping comes from the [official OpenCode Go endpoint table](https://opencode.ai/docs/go/#endpoints)
-or direct protocol verification against the API.
+OpenCode Go uses the inference API at
+`https://opencode.ai/inference/go/openai/v1`. Its live catalog spans
+OpenAI-compatible chat completions, Anthropic-compatible messages, Google
+Gemini, and OpenAI Responses; the proxy selects the wire protocol from each
+model's `recommended_api` metadata.
 
 ## Account and authentication
 
@@ -47,28 +47,28 @@ an expired refresh failure is returned rather than silently serving stale data.
 
 ## Models
 
-Run `cc-proxy models list` for the statically registered catalog. Every
-registered model has a provider-qualified form. Bare IDs are also accepted when
-they do not belong to another provider:
+The proxy keeps no built-in OpenCode model list. It fetches the live catalog
+with `cc-proxy models refresh opencode` and saves each chat model's wire
+protocol alongside it. The proxy also refreshes the list in the background.
+Run `cc-proxy models list` to see the saved models.
+
+Every listed model works with its provider-qualified ID:
 
 ```sh
-ANTHROPIC_MODEL=opencode-go/glm-5.2 \
-ANTHROPIC_DEFAULT_HAIKU_MODEL=opencode-go/glm-5.2 \
-  claude --model opencode-go/glm-5.2
+ANTHROPIC_MODEL=opencode-go/<model-id> \
+  claude --model opencode-go/<model-id>
 ```
 
-The bare IDs `gpt-5.6-luna`, `gpt-6-luna`, `grok-4.5`, `grok-4.6`, `grok-4.7`,
-`kimi-k3`, and `kimi-k2.6` remain owned by the existing Codex, Grok, or Kimi
-providers. Prefix those IDs with `opencode-go/` to select the OpenCode Go
-version.
+Bare IDs also work when they do not belong to another provider. IDs that
+another provider already owns, such as Codex's `gpt-*` or Kimi's `kimi-*`,
+need the `opencode-go/` prefix to reach OpenCode Go.
 
-Any other `opencode-go/<model-id>` is forwarded to OpenCode Go even when the
-local catalog has never seen it, using the wire protocol inferred from the
-model family (minimax and qwen use messages, grok/gpt/muse-spark use
-responses, everything else uses chat completions). Refresh the catalog with
-`scripts/refresh-opencode-models.py` when new models appear so they resolve to
-their documented protocol instead of the inference. IDs OpenCode Go does not
-serve fail with its own upstream error.
+Any other `opencode-go/<model-id>` is forwarded to OpenCode Go even before a
+refresh, using the wire protocol inferred from the model family (minimax,
+qwen, and claude use messages; grok, gpt, muse-spark, muse-ember, and subq use
+responses; gemini uses Google; everything else uses chat completions). After a
+refresh, the catalog metadata is authoritative. IDs OpenCode Go does not serve
+fail with its own upstream error.
 
 ## Tools and streaming
 
@@ -85,12 +85,14 @@ locally and does not send that request to OpenCode Go.
 ## Configuration
 
 - `CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY`, or `opencode.apiKey` supplies the key.
-- `CCP_OPENCODE_BASE_URL` or `opencode.baseUrl` changes the API base URL.
+- `CCP_OPENCODE_BASE_URL` or `opencode.baseUrl` changes the API base URL. A
+  saved legacy `/zen/go/...` address is upgraded to the v2 inference root;
+  custom addresses are kept.
 
 OpenCode Go adds and removes model IDs over time. Unknown `opencode-go/`
 IDs are forwarded upstream instead of being rejected locally, so a catalog
 change on their side never breaks routing here. Access, usage-limit, and
 unknown-model errors are surfaced from OpenCode Go.
 
-Run `scripts/refresh-opencode-models.py --help` to refresh the registered
-catalog from the live `/v1/models` endpoint.
+Run `cc-proxy models refresh opencode` to update the saved catalog from the
+live `/models` endpoint.

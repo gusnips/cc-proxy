@@ -1,11 +1,13 @@
 pub mod chat;
 pub mod client;
 pub mod google;
+pub mod identity;
 pub mod messages;
 pub mod model;
 pub mod responses;
 pub mod usage;
 pub mod zen;
+pub mod zen_agent;
 
 use std::sync::Arc;
 
@@ -140,9 +142,10 @@ impl OpenCodeProvider {
         self.zen.then_some(body.anthropic_beta.as_deref()).flatten()
     }
 
-    /// OpenCode Zen's free models take no key, and refuse a stale one. Every
-    /// other call carries the selected account's key, so switching accounts
-    /// switches the key.
+    /// OpenCode Zen's free models accept the selected account's key (using its
+    /// own free quota) and retry as the public credential when the key is
+    /// stale. Other calls carry the selected account's key, so switching
+    /// accounts switches the key.
     async fn client_for(
         &self,
         model_id: &str,
@@ -150,7 +153,16 @@ impl OpenCodeProvider {
     ) -> Result<Arc<OpenCodeClient>, String> {
         let client = self.client()?;
         if self.zen && model::is_zen_free_model(model_id) {
-            return Ok(Arc::new(client.anonymous()));
+            if self.pinned_client {
+                return Ok(Arc::new(client.with_anonymous_fallback()));
+            }
+            return match zen::access_token(account).await {
+                Ok(Some(token)) if token != "public" => Ok(Arc::new(
+                    client.with_key(Some(token)).with_anonymous_fallback(),
+                )),
+                Ok(_) => Ok(Arc::new(client.anonymous())),
+                Err(error) => Err(format!("can't read the Zen sign-in: {error:#}")),
+            };
         }
         if self.pinned_client {
             return Ok(client);
@@ -181,22 +193,27 @@ impl OpenCodeProvider {
 
     fn prepare_chat(
         &self,
-        body: &mut MessagesRequest,
+        body: &MessagesRequest,
         model_id: &str,
-    ) -> anyhow::Result<(chat::ChatRequest, chat::ChatUpstream)> {
-        let upstream = if !self.zen {
-            chat::OPENCODE_GO
-        } else if model::is_zen_free_model(model_id) && offer_opencode_read(body) {
-            chat::OPENCODE_ZEN_READ
-        } else {
+    ) -> anyhow::Result<(
+        chat::ChatRequest,
+        chat::ChatUpstream,
+        Option<zen_agent::AgentPolicy>,
+    )> {
+        let upstream = if self.zen {
             chat::OPENCODE_ZEN
+        } else {
+            chat::OPENCODE_GO
         };
-        Ok((chat::prepare_request(body, model_id)?, upstream))
+        let mut request = chat::prepare_request(body, model_id)?;
+        let policy = (self.zen && model::is_zen_free_model(model_id))
+            .then(|| zen_agent::apply_chat_request(&mut request));
+        Ok((request, upstream, policy))
     }
 
     async fn buffered_messages_response(
         &self,
-        mut body: MessagesRequest,
+        body: MessagesRequest,
         mut ctx: RequestContext,
     ) -> Response {
         if !self.pinned_client
@@ -221,10 +238,11 @@ impl OpenCodeProvider {
 
         let value = match spec.endpoint {
             EndpointKind::ChatCompletions => {
-                let (translated, chat_upstream) = match self.prepare_chat(&mut body, &spec.id) {
-                    Ok(prepared) => prepared,
-                    Err(error) => return invalid_request_response(error),
-                };
+                let (translated, chat_upstream, zen_policy) =
+                    match self.prepare_chat(&body, &spec.id) {
+                        Ok(prepared) => prepared,
+                        Err(error) => return invalid_request_response(error),
+                    };
                 mark_upstream_started(&ctx);
                 let upstream = match client
                     .post_for_provider(
@@ -249,7 +267,12 @@ impl OpenCodeProvider {
                 };
                 capture_buffered_upstream(&ctx, &bytes, "sse");
                 match chat::accumulate_response(chat_upstream, &bytes, &message_id, requested) {
-                    Ok(value) => value,
+                    Ok(mut value) => {
+                        if let Some(policy) = &zen_policy {
+                            zen_agent::apply_message_policy(&mut value, policy);
+                        }
+                        value
+                    }
                     Err(error) => {
                         return upstream_error::translation_error(
                             error,
@@ -260,16 +283,22 @@ impl OpenCodeProvider {
                 }
             }
             EndpointKind::Messages => {
-                let translated = match messages::prepare_request(&body, &spec.id) {
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let mut translated = match messages::prepare_request(&body, &spec.id) {
                     Ok(translated) => translated,
                     Err(error) => return invalid_request_response(error),
                 };
+                let zen_policy =
+                    free_zen.then(|| zen_agent::apply_anthropic_request(&mut translated));
+                if free_zen && let Some(object) = translated.as_object_mut() {
+                    object.insert("stream".into(), serde_json::json!(true));
+                }
                 mark_upstream_started(&ctx);
                 let upstream = match client
                     .post_for_provider(
                         spec.endpoint,
                         &translated,
-                        false,
+                        free_zen,
                         ctx.traffic.clone(),
                         ctx.session_id.as_deref(),
                         self.slug(),
@@ -286,18 +315,36 @@ impl OpenCodeProvider {
                     Ok(bytes) => bytes,
                     Err(error) => return map_error(error),
                 };
-                capture_buffered_upstream(&ctx, &bytes, "json");
-                match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(value) => value,
-                    Err(error) => return invalid_upstream_response(error),
+                capture_buffered_upstream(&ctx, &bytes, if free_zen { "sse" } else { "json" });
+                let mut value = if free_zen {
+                    match messages::accumulate_response(&bytes) {
+                        Ok(value) => value,
+                        Err(error) => return invalid_upstream_response(error),
+                    }
+                } else {
+                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(value) => value,
+                        Err(error) => return invalid_upstream_response(error),
+                    }
+                };
+                if let Some(policy) = &zen_policy {
+                    zen_agent::apply_message_policy(&mut value, policy);
                 }
+                value
             }
             EndpointKind::Responses => {
-                let translated =
-                    match responses::prepare_request(&body, &spec.id, ctx.session_id.clone()) {
-                        Ok(translated) => translated,
-                        Err(error) => return invalid_request_response(error),
-                    };
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let session = if self.zen {
+                    None
+                } else {
+                    ctx.session_id.clone()
+                };
+                let mut translated = match responses::prepare_request(&body, &spec.id, session) {
+                    Ok(translated) => translated,
+                    Err(error) => return invalid_request_response(error),
+                };
+                let zen_policy =
+                    free_zen.then(|| zen_agent::apply_responses_request(&mut translated));
                 mark_upstream_started(&ctx);
                 let upstream = match client
                     .post_for_provider(
@@ -322,22 +369,29 @@ impl OpenCodeProvider {
                 };
                 capture_buffered_upstream(&ctx, &bytes, "sse");
                 match responses::accumulate_response(&bytes, &message_id, requested) {
-                    Ok(value) => value,
+                    Ok(mut value) => {
+                        if let Some(policy) = &zen_policy {
+                            zen_agent::apply_message_policy(&mut value, policy);
+                        }
+                        value
+                    }
                     Err(error) => return invalid_upstream_response(error),
                 }
             }
             EndpointKind::Google => {
-                let translated =
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let mut translated =
                     match google::prepare_request(&body, google::ToolSchemas::JsonSchema) {
                         Ok(translated) => translated,
                         Err(error) => return invalid_request_response(error),
                     };
+                let zen_policy = free_zen.then(|| zen_agent::apply_google_request(&mut translated));
                 mark_upstream_started(&ctx);
                 let upstream = match client
                     .post_google(
                         &spec.id,
                         &translated,
-                        false,
+                        free_zen,
                         ctx.traffic.clone(),
                         ctx.session_id.as_deref(),
                         self.slug(),
@@ -354,9 +408,20 @@ impl OpenCodeProvider {
                     Ok(bytes) => bytes,
                     Err(error) => return map_error(error),
                 };
-                capture_buffered_upstream(&ctx, &bytes, "json");
-                match google::accumulate_response(self.label(), &bytes, &message_id, requested) {
-                    Ok(value) => value,
+                capture_buffered_upstream(&ctx, &bytes, if free_zen { "sse" } else { "json" });
+                match google::accumulate_response(
+                    self.label(),
+                    &bytes,
+                    &message_id,
+                    requested,
+                    None,
+                ) {
+                    Ok(mut value) => {
+                        if let Some(policy) = &zen_policy {
+                            zen_agent::apply_message_policy(&mut value, policy);
+                        }
+                        value
+                    }
                     Err(error) => {
                         return upstream_error::translation_error(
                             error,
@@ -484,8 +549,8 @@ impl Provider for OpenCodeProvider {
         let require_key = self.require_key(&spec.id);
         let body = match spec.endpoint {
             EndpointKind::ChatCompletions => {
-                let (translated, chat_upstream) = self
-                    .prepare_chat(&mut body, &spec.id)
+                let (translated, chat_upstream, zen_policy) = self
+                    .prepare_chat(&body, &spec.id)
                     .map_err(invalid_request_provider_error)?;
                 let upstream = client
                     .post_for_provider(
@@ -501,7 +566,7 @@ impl Provider for OpenCodeProvider {
                     )
                     .await
                     .map_err(opencode_provider_error)?;
-                chat::stream_body(
+                let body = chat::stream_body(
                     chat_upstream,
                     upstream.into_stream(),
                     message_id,
@@ -509,11 +574,18 @@ impl Provider for OpenCodeProvider {
                     ctx.monitor.clone(),
                     ctx.req_id.clone(),
                     ctx.traffic.clone(),
-                )
+                );
+                match zen_policy {
+                    Some(policy) => zen_agent::filter_body(body, policy),
+                    None => body,
+                }
             }
             EndpointKind::Messages => {
-                let translated = messages::prepare_request(&body, &spec.id)
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let mut translated = messages::prepare_request(&body, &spec.id)
                     .map_err(invalid_request_provider_error)?;
+                let zen_policy =
+                    free_zen.then(|| zen_agent::apply_anthropic_request(&mut translated));
                 let upstream = client
                     .post_for_provider(
                         spec.endpoint,
@@ -528,18 +600,29 @@ impl Provider for OpenCodeProvider {
                     )
                     .await
                     .map_err(opencode_provider_error)?;
-                messages::stream_body(
+                let body = messages::stream_body(
                     upstream.into_stream(),
                     self.label(),
                     ctx.monitor.clone(),
                     ctx.req_id.clone(),
                     ctx.traffic.clone(),
-                )
+                );
+                match zen_policy {
+                    Some(policy) => zen_agent::filter_body(body, policy),
+                    None => body,
+                }
             }
             EndpointKind::Responses => {
-                let translated =
-                    responses::prepare_request(&body, &spec.id, ctx.session_id.clone())
-                        .map_err(invalid_request_provider_error)?;
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let session = if self.zen {
+                    None
+                } else {
+                    ctx.session_id.clone()
+                };
+                let mut translated = responses::prepare_request(&body, &spec.id, session)
+                    .map_err(invalid_request_provider_error)?;
+                let zen_policy =
+                    free_zen.then(|| zen_agent::apply_responses_request(&mut translated));
                 let upstream = client
                     .post_for_provider(
                         spec.endpoint,
@@ -554,18 +637,25 @@ impl Provider for OpenCodeProvider {
                     )
                     .await
                     .map_err(opencode_provider_error)?;
-                responses::stream_body(
+                let body = responses::stream_body(
                     upstream,
                     message_id,
                     requested.to_string(),
                     ctx.monitor.clone(),
                     ctx.req_id.clone(),
                     ctx.traffic.clone(),
-                )
+                );
+                match zen_policy {
+                    Some(policy) => zen_agent::filter_body(body, policy),
+                    None => body,
+                }
             }
             EndpointKind::Google => {
-                let translated = google::prepare_request(&body, google::ToolSchemas::JsonSchema)
-                    .map_err(invalid_request_provider_error)?;
+                let free_zen = self.zen && model::is_zen_free_model(&spec.id);
+                let mut translated =
+                    google::prepare_request(&body, google::ToolSchemas::JsonSchema)
+                        .map_err(invalid_request_provider_error)?;
+                let zen_policy = free_zen.then(|| zen_agent::apply_google_request(&mut translated));
                 let upstream = client
                     .post_google(
                         &spec.id,
@@ -580,15 +670,22 @@ impl Provider for OpenCodeProvider {
                     )
                     .await
                     .map_err(opencode_provider_error)?;
-                google::stream_body(
+                let body = google::stream_body(
                     upstream.into_stream(),
-                    self.label(),
-                    message_id,
-                    requested.to_string(),
-                    ctx.monitor.clone(),
-                    ctx.req_id.clone(),
-                    ctx.traffic.clone(),
-                )
+                    google::StreamInfo {
+                        provider_name: self.label(),
+                        message_id,
+                        requested_model: requested.to_string(),
+                        signature_context: None,
+                        monitor: ctx.monitor.clone(),
+                        req_id: ctx.req_id.clone(),
+                        traffic: ctx.traffic.clone(),
+                    },
+                );
+                match zen_policy {
+                    Some(policy) => zen_agent::filter_body(body, policy),
+                    None => body,
+                }
             }
         };
 
@@ -618,61 +715,6 @@ fn opencode_provider_error(error: OpenCodeError) -> ProviderError {
 
 fn map_error(error: OpenCodeError) -> Response {
     opencode_provider_error(error).response()
-}
-
-/// OpenCode Zen's free tier answers only a streamed call whose tools include
-/// OpenCode's own `read`, and every chat call here streams. Claude Code names
-/// that tool `Read`, so it goes out as `read`. A call without it gets a `read`
-/// the model is told not to use, or can't use when the call had no tools.
-/// Returns whether `Read` was renamed, so the model's calls get its name back.
-fn offer_opencode_read(body: &mut MessagesRequest) -> bool {
-    const SENT: &str = "read";
-    const CLAUDE: &str = "Read";
-    let named = |value: &serde_json::Value, name: &str| {
-        value.get("name").and_then(serde_json::Value::as_str) == Some(name)
-    };
-    let tools = body
-        .extra
-        .entry("tools")
-        .or_insert_with(|| serde_json::json!([]));
-    let Some(tools) = tools.as_array_mut() else {
-        return false;
-    };
-    if tools.iter().any(|tool| named(tool, SENT)) {
-        return false;
-    }
-    let Some(read) = tools.iter_mut().find(|tool| named(tool, CLAUDE)) else {
-        let had_tools = !tools.is_empty();
-        tools.push(serde_json::json!({
-            "name": SENT,
-            "description": "Not available in this conversation. Never call it.",
-            "input_schema": {"type": "object", "properties": {}}
-        }));
-        if !had_tools {
-            body.extra
-                .insert("tool_choice".into(), serde_json::json!({"type": "none"}));
-        }
-        return false;
-    };
-    read["name"] = serde_json::json!(SENT);
-    for message in &mut body.messages {
-        let Some(blocks) = message.content.as_array_mut() else {
-            continue;
-        };
-        for block in blocks {
-            if block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
-                && named(block, CLAUDE)
-            {
-                block["name"] = serde_json::json!(SENT);
-            }
-        }
-    }
-    if let Some(choice) = body.extra.get_mut("tool_choice")
-        && named(choice, CLAUDE)
-    {
-        choice["name"] = serde_json::json!(SENT);
-    }
-    true
 }
 
 fn unsupported_model(requested: &str) -> Response {
@@ -1027,7 +1069,7 @@ mod tests {
         let client = OpenCodeClient::new("https://example.com/v1".into(), None).unwrap();
         let provider = OpenCodeProvider::with_client(client);
         let body: MessagesRequest = serde_json::from_value(json!({
-            "model": "glm-5.2",
+            "model": "opencode-go/glm-5.2",
             "messages": [{"role": "user", "content": "hello"}]
         }))
         .unwrap();
@@ -1048,7 +1090,11 @@ mod tests {
         let provider = OpenCodeProvider::with_client(
             OpenCodeClient::new("https://example.com/v1".into(), None).unwrap(),
         );
-        for model in ["glm-5.2", "minimax-m3", "opencode-go/gpt-5.6-luna"] {
+        for model in [
+            "opencode-go/glm-5.2",
+            "opencode-go/minimax-m3",
+            "opencode-go/gpt-5.6-luna",
+        ] {
             let body: MessagesRequest = serde_json::from_value(json!({
                 "model": model,
                 "messages": [{"role": "user", "content": "hello world"}]
@@ -1210,7 +1256,7 @@ mod tests {
                 .unwrap(),
         );
         let body: MessagesRequest = serde_json::from_value(json!({
-            "model": "glm-5.2",
+            "model": "opencode-go/glm-5.2",
             "messages": [{"role": "user", "content": "hello"}]
         }))
         .unwrap();
@@ -1235,7 +1281,7 @@ mod tests {
     async fn buffered_messages_cover_all_three_upstream_protocols() {
         let (provider, server) = mock_provider().await;
         for (model, expected) in [
-            ("glm-5.2", "hello from chat"),
+            ("opencode-go/glm-5.2", "hello from chat"),
             ("opencode-go/minimax-m3", "hello from messages"),
             ("opencode-go/gpt-5.6-luna", "hello from responses"),
         ] {
@@ -1328,7 +1374,7 @@ mod tests {
     async fn streaming_contract_covers_all_three_upstream_protocols() {
         let (provider, server) = mock_provider().await;
         for model in [
-            "glm-5.2",
+            "opencode-go/glm-5.2",
             "opencode-go/minimax-m3",
             "opencode-go/gpt-5.6-luna",
         ] {
@@ -1358,7 +1404,7 @@ mod tests {
     async fn rate_limit_and_retry_after_are_preserved() {
         let (provider, server) = mock_provider().await;
         let body: MessagesRequest = serde_json::from_value(json!({
-            "model": "qwen3.7-max",
+            "model": "opencode-go/qwen3.7-max",
             "messages": [{"role":"user","content":"hello"}]
         }))
         .unwrap();
@@ -1398,9 +1444,10 @@ mod tests {
 
     /// What the live free tier checks, measured against OpenCode Zen: a
     /// streamed call with an `opencode/` user agent, `x-opencode-session`, and
-    /// a tool named `read`. A stale key turns it into "Invalid credential".
+    /// a tool named `read`. Free models try the selected key first (its own
+    /// free quota) and retry as `Bearer public` when that key is stale.
     #[tokio::test]
-    async fn zen_free_models_get_opencodes_read_and_no_key() {
+    async fn zen_free_models_use_key_then_retry_anonymous() {
         async fn capture_chat(
             State(seen): State<SeenChat>,
             headers: HeaderMap,
@@ -1411,7 +1458,18 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            seen.lock().unwrap().push((auth, body));
+            let free = body["model"].as_str().is_some_and(model::is_zen_free_model);
+            seen.lock().unwrap().push((auth.clone(), body));
+            if auth == "Bearer stale-key" && free {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "type": "error",
+                        "error": {"type": "invalid_credential", "message": "Invalid credential"}
+                    })),
+                )
+                    .into_response();
+            }
             let sse = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"file_path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
                 "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
@@ -1477,22 +1535,29 @@ mod tests {
                 .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
                 .collect::<Vec<_>>()
         };
-        let (auth, sent) = &seen[0];
-        assert!(auth.is_empty(), "the free tier got a key: {auth}");
-        assert_eq!(tool_names(sent), ["Bash", "read"]);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, "Bearer stale-key");
+        let (auth, sent) = &seen[1];
+        assert_eq!(auth, "Bearer public");
+        let names = tool_names(sent);
+        assert_eq!(names.len(), zen_agent::manifest_len() + 2);
+        assert!(names.contains(&"read".to_string()));
+        assert_eq!(&names[zen_agent::manifest_len()..], ["Bash", "Read"]);
         assert_eq!(
             sent["tool_choice"],
-            json!({"type": "function", "function": {"name": "read"}})
+            json!({"type": "function", "function": {"name": "Read"}})
         );
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with(zen_agent::PREAMBLE_MARKER));
         let earlier_call = sent["messages"]
             .as_array()
             .unwrap()
             .iter()
             .find_map(|message| message.get("tool_calls"))
             .unwrap();
-        assert_eq!(earlier_call[0]["function"]["name"], "read");
+        assert_eq!(earlier_call[0]["function"]["name"], "Read");
         // Paid models keep the key and Claude Code's names.
-        let (auth, sent) = &seen[1];
+        let (auth, sent) = &seen[2];
         assert_eq!(auth, "Bearer stale-key");
         assert_eq!(tool_names(sent), ["Bash", "Read"]);
     }
@@ -1555,33 +1620,5 @@ mod tests {
             seen.lock().unwrap().as_slice(),
             ["context-management-2025-06-27", ""]
         );
-    }
-
-    #[test]
-    fn calls_without_claude_codes_read_still_offer_opencodes() {
-        let request = |extra: serde_json::Value| -> MessagesRequest {
-            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
-            body.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            serde_json::from_value(body).unwrap()
-        };
-
-        // No tools at all: a `read` the model can't call.
-        let mut bare = request(json!({}));
-        assert!(!offer_opencode_read(&mut bare));
-        assert_eq!(bare.extra["tools"][0]["name"], "read");
-        assert_eq!(bare.extra["tool_choice"], json!({"type": "none"}));
-
-        // Tools without `Read`: a `read` it is told not to use.
-        let mut other = request(json!({"tools": [{"name": "Bash", "input_schema": {}}]}));
-        assert!(!offer_opencode_read(&mut other));
-        assert_eq!(other.extra["tools"][1]["name"], "read");
-        assert!(other.extra.get("tool_choice").is_none());
-
-        // Already OpenCode's own `read`: left as it is.
-        let mut native = request(json!({"tools": [{"name": "read", "input_schema": {}}]}));
-        assert!(!offer_opencode_read(&mut native));
-        assert_eq!(native.extra["tools"].as_array().unwrap().len(), 1);
     }
 }

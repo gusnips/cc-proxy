@@ -55,6 +55,13 @@ impl Sandbox {
         common::write_auth(&self.config_dir(), provider);
     }
 
+    /// Seed a provider's saved model list, as a prior `models refresh` would.
+    fn seed_models(&self, provider: &str, ids: &[&str]) {
+        let path = self.config_dir().join(provider).join("models.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(ids).unwrap()).unwrap();
+    }
+
     /// OpenCode Go signs in with a key in config.json, not an auth file.
     fn sign_in_with_key(&self) {
         std::fs::create_dir_all(self.config_dir()).unwrap();
@@ -610,6 +617,16 @@ fn picker_labels_follow_active_provider_maps_and_restore_the_original_picker() {
 fn use_asks_a_reseller_for_each_claude_name_and_again_only_for_empty_ones() {
     let sandbox = Sandbox::new();
     sandbox.sign_in_with_key();
+    // Synthetic catalog entries, as a prior `models refresh` would save.
+    sandbox.seed_models(
+        "opencode",
+        &[
+            "fixture-alpha",
+            "fixture-beta",
+            "fixture-gamma",
+            "fixture-delta",
+        ],
+    );
 
     // OpenCode Go resells other vendors' models, so cc-proxy picks none.
     // fable: a search, then a number. opus: a number from the first list.
@@ -617,7 +634,7 @@ fn use_asks_a_reseller_for_each_claude_name_and_again_only_for_empty_ones() {
     sandbox
         .cmd()
         .args(["use", "opencode"])
-        .write_stdin("kimi\n1\n1\nopencode-go/glm-5.2\n\n")
+        .write_stdin("beta\n1\n1\nopencode-go/fixture-gamma\n\n")
         .assert()
         .success()
         .stdout(contains(
@@ -629,9 +646,9 @@ fn use_asks_a_reseller_for_each_claude_name_and_again_only_for_empty_ones() {
         ));
     let kept = sandbox.route()["tiers"]["opencode"].clone();
     let model = |tier: &str| kept[tier].as_str().unwrap_or_default().to_string();
-    assert!(model("fable").starts_with("opencode-go/kimi"), "{kept}");
-    assert!(model("opus").starts_with("opencode-go/"), "{kept}");
-    assert_eq!(model("sonnet"), "opencode-go/glm-5.2");
+    assert_eq!(model("fable"), "opencode-go/fixture-beta", "{kept}");
+    assert!(model("opus").starts_with("opencode-go/fixture-"), "{kept}");
+    assert_eq!(model("sonnet"), "opencode-go/fixture-gamma", "{kept}");
     assert!(kept.get("haiku").is_none(), "{kept}");
 
     // Only the name still without a model is asked again.

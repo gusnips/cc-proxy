@@ -2,7 +2,8 @@
 //! wire translator. Shared by OpenCode (`opencode`, `opencode-zen`), the
 //! native `gemini` provider and `antigravity`.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -17,12 +18,25 @@ use crate::anthropic::{
 };
 use crate::monitor::MonitorHandle;
 use crate::providers::{
+    gemini_signatures::{
+        MIN_SIGNATURE_LENGTH, ReplySignatureContext, SignatureFamily, SignatureStore,
+        extend_history_hash, reply_text, with_text_signature,
+    },
     grok::translate::stream::{SseDecoder, stream_error},
     translate_shared::{ContentBlock, flatten_system_text, normalize_content},
 };
 use crate::traffic::{StreamTrafficCapture, TrafficCapture};
 
 const DEFAULT_MAX_TOKENS: u32 = 32_000;
+/// Gemini 3.8 / Gemini 4 accept at most this many output tokens.
+const GEMINI_MAX_OUTPUT_TOKENS: u32 = 65_536;
+/// Gemini accepts at most 5 stop sequences.
+const MAX_STOP_SEQUENCES: usize = 5;
+/// Tells Cloud Code to skip signature validation on a call we have no
+/// signature for. From Google's thought-signature documentation.
+const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+const GEMINI_DEFAULT_THINKING_BUDGET: u64 = 16_000;
+const GEMINI_DEFAULT_THINKING_BUDGET_LIMIT: u64 = 128_000;
 
 fn emit_sse(out: &mut Vec<u8>, event: &str, payload: &Value) {
     let data = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
@@ -40,7 +54,24 @@ pub enum ToolSchemas {
     OpenApi,
 }
 
+/// Gemini-only behaviour for Cloud Code Assist (Antigravity): signed thinking
+/// parts, cached thought signatures, thinking config, tool choice and the
+/// `error` shape for failed tool results.
+pub struct GeminiWire<'a> {
+    pub store: &'a SignatureStore,
+    pub model: &'a str,
+    pub system: Option<&'a Value>,
+}
+
 pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::Result<Value> {
+    prepare_request_with(body, schemas, None)
+}
+
+pub fn prepare_request_with(
+    body: &MessagesRequest,
+    schemas: ToolSchemas,
+    gemini: Option<GeminiWire<'_>>,
+) -> anyhow::Result<Value> {
     let mut tool_names_by_id: HashMap<String, String> = HashMap::new();
     for message in &body.messages {
         for block in normalize_content(&message.content, json!({})) {
@@ -50,66 +81,28 @@ pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::
         }
     }
 
+    let restored = match &gemini {
+        Some(wire) => restored_text_signatures(body, wire),
+        None => Vec::new(),
+    };
+
     let mut contents = Vec::new();
-    for message in &body.messages {
+    for (index, message) in body.messages.iter().enumerate() {
         let role = if message.role == "assistant" {
             "model"
         } else {
             "user"
         };
-        let mut parts = Vec::new();
-        let mut saw_call_in_turn = false;
-        for block in normalize_content(&message.content, json!({})) {
-            match block {
-                ContentBlock::Text { text } => {
-                    if !text.is_empty() {
-                        parts.push(json!({ "text": text }));
-                    }
-                }
-                ContentBlock::Thinking { .. } => {}
-                ContentBlock::Image { source } => {
-                    if source.source_type == "base64" && !source.data.is_empty() {
-                        parts.push(json!({
-                            "inlineData": {
-                                "mimeType": source.media_type,
-                                "data": source.data
-                            }
-                        }));
-                    }
-                }
-                ContentBlock::ToolUse { id, name, input } => {
-                    let args = if input.is_object() { input } else { json!({}) };
-                    let mut part = json!({
-                        "functionCall": {
-                            "id": id,
-                            "name": name,
-                            "args": args
-                        }
-                    });
-                    if !saw_call_in_turn {
-                        saw_call_in_turn = true;
-                        part["thoughtSignature"] = json!("skip_thought_signature_validator");
-                    }
-                    parts.push(part);
-                }
-                ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    is_error,
-                } => {
-                    let name = tool_names_by_id
-                        .get(&tool_use_id)
-                        .cloned()
-                        .unwrap_or_else(|| tool_use_id.clone());
-                    parts.extend(tool_result_parts(
-                        &tool_use_id,
-                        &name,
-                        &content,
-                        is_error.unwrap_or(false),
-                    ));
-                }
+        let parts = match &gemini {
+            Some(wire) => {
+                let content = match restored.get(index).and_then(|sig| sig.as_deref()) {
+                    Some(signature) => Cow::Owned(with_text_signature(&message.content, signature)),
+                    None => Cow::Borrowed(&message.content),
+                };
+                gemini_parts(&content, &tool_names_by_id, wire.store)
             }
-        }
+            None => plain_parts(&message.content, &tool_names_by_id),
+        };
         if !parts.is_empty() {
             contents.push(json!({
                 "role": role,
@@ -133,6 +126,7 @@ pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::
     }
 
     if let Some(tools) = body.extra.get("tools").and_then(Value::as_array) {
+        let mut declared_names = HashSet::new();
         let declarations: Vec<Value> = tools
             .iter()
             .filter_map(|tool| {
@@ -145,6 +139,7 @@ pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::
                 {
                     return None;
                 }
+                declared_names.insert(name.to_string());
                 let mut decl = Map::new();
                 decl.insert("name".to_string(), Value::String(name.to_string()));
                 if let Some(desc) = tool.get("description").and_then(Value::as_str)
@@ -169,14 +164,23 @@ pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::
                 "tools".to_string(),
                 json!([{ "functionDeclarations": declarations }]),
             );
+            if let Some(config) = gemini_tool_config(body, &declared_names) {
+                payload.insert(
+                    "toolConfig".to_string(),
+                    json!({ "functionCallingConfig": config }),
+                );
+            }
         }
     }
 
     let mut gen_cfg = Map::new();
-    let max_tokens = body
+    let mut max_tokens = body
         .max_tokens
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_MAX_TOKENS);
+    if gemini.is_some() {
+        max_tokens = max_tokens.min(GEMINI_MAX_OUTPUT_TOKENS);
+    }
     gen_cfg.insert("maxOutputTokens".to_string(), json!(max_tokens));
     if let Some(temp) = body.extra.get("temperature").and_then(Value::as_f64) {
         gen_cfg.insert("temperature".to_string(), json!(temp));
@@ -184,15 +188,509 @@ pub fn prepare_request(body: &MessagesRequest, schemas: ToolSchemas) -> anyhow::
     if let Some(top_p) = body.extra.get("top_p").and_then(Value::as_f64) {
         gen_cfg.insert("topP".to_string(), json!(top_p));
     }
+    if let Some(top_k) = body.extra.get("top_k").and_then(Value::as_u64) {
+        gen_cfg.insert("topK".to_string(), json!(top_k));
+    }
+    if let Some(stops) = stop_sequences(body) {
+        gen_cfg.insert("stopSequences".to_string(), json!(stops));
+    }
+    if let Some(wire) = &gemini {
+        if is_thinking_model(wire.model) {
+            let (thinking, adjusted) = gemini_thinking_config(body, wire.model, max_tokens);
+            gen_cfg.insert("thinkingConfig".to_string(), thinking);
+            gen_cfg.insert("maxOutputTokens".to_string(), json!(adjusted));
+        }
+        if let Some(schema) = gemini_output_schema(body)? {
+            gen_cfg.insert("responseMimeType".to_string(), json!("application/json"));
+            gen_cfg.insert("responseSchema".to_string(), schema);
+        }
+    }
     payload.insert("generationConfig".to_string(), Value::Object(gen_cfg));
 
     Ok(Value::Object(payload))
 }
 
+/// The non-Gemini path, shared by OpenCode and the native Gemini provider.
+fn plain_parts(content: &Value, tool_names_by_id: &HashMap<String, String>) -> Vec<Value> {
+    let mut parts = Vec::new();
+    let mut saw_call_in_turn = false;
+    for block in normalize_content(content, json!({})) {
+        match block {
+            ContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    parts.push(json!({ "text": text }));
+                }
+            }
+            ContentBlock::Thinking { .. } => {}
+            ContentBlock::Image { source } => {
+                if source.source_type == "base64" && !source.data.is_empty() {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": source.media_type,
+                            "data": source.data
+                        }
+                    }));
+                }
+            }
+            ContentBlock::ToolUse { id, name, input } => {
+                let args = if input.is_object() { input } else { json!({}) };
+                let mut part = json!({
+                    "functionCall": {
+                        "id": id,
+                        "name": name,
+                        "args": args
+                    }
+                });
+                if !saw_call_in_turn {
+                    saw_call_in_turn = true;
+                    part["thoughtSignature"] = json!(SKIP_THOUGHT_SIGNATURE);
+                }
+                parts.push(part);
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let name = tool_names_by_id
+                    .get(&tool_use_id)
+                    .cloned()
+                    .unwrap_or_else(|| tool_use_id.clone());
+                parts.extend(tool_result_parts(
+                    &tool_use_id,
+                    &name,
+                    &content,
+                    is_error.unwrap_or(false),
+                    false,
+                ));
+            }
+        }
+    }
+    parts
+}
+
+/// The Gemini path: signed thinking parts, thought signatures on calls and
+/// text, and the failure shape Gemini reads for a failed tool result.
+fn gemini_parts(
+    content: &Value,
+    tool_names_by_id: &HashMap<String, String>,
+    store: &SignatureStore,
+) -> Vec<Value> {
+    let mut parts = Vec::new();
+    let blocks = match content {
+        Value::String(text) => {
+            if !text.is_empty() {
+                parts.push(json!({ "text": text }));
+            }
+            return parts;
+        }
+        Value::Array(items) => items,
+        _ => return parts,
+    };
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let mut part = json!({ "text": text });
+                if let Some(signature) = long_signature(block.get("thoughtSignature")) {
+                    part["thoughtSignature"] = Value::String(signature.to_string());
+                }
+                parts.push(part);
+            }
+            "image" => {
+                let Some(source) = block.get("source") else {
+                    continue;
+                };
+                let source_type = source
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("base64");
+                let data = source
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if source_type == "base64" && !data.is_empty() {
+                    let media_type = source
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/png");
+                    parts.push(json!({
+                        "inlineData": { "mimeType": media_type, "data": data }
+                    }));
+                }
+            }
+            "thinking" => {
+                let Some(signature) = long_signature(block.get("signature")) else {
+                    continue;
+                };
+                // Only reasoning this proxy saw Gemini produce is replayed; a
+                // signature from another model is dropped.
+                if store.signature_family(signature) != Some(SignatureFamily::Gemini) {
+                    continue;
+                }
+                let thinking = block.get("thinking").and_then(Value::as_str).unwrap_or("");
+                parts.push(json!({
+                    "text": thinking,
+                    "thought": true,
+                    "thoughtSignature": signature
+                }));
+            }
+            "tool_use" => {
+                let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                let args = if input.is_object() { input } else { json!({}) };
+                let signature = block
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| !signature.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| store.tool_signature(id))
+                    .unwrap_or_else(|| SKIP_THOUGHT_SIGNATURE.to_string());
+                parts.push(json!({
+                    "functionCall": { "id": id, "name": name, "args": args },
+                    "thoughtSignature": signature
+                }));
+            }
+            "tool_result" => {
+                let tool_use_id = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let content = block
+                    .get("content")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(String::new()));
+                let is_error = block
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let name = tool_names_by_id
+                    .get(tool_use_id)
+                    .cloned()
+                    .unwrap_or_else(|| tool_use_id.to_string());
+                parts.extend(tool_result_parts(
+                    tool_use_id,
+                    &name,
+                    &content,
+                    is_error,
+                    true,
+                ));
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+fn long_signature(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH)
+}
+
+/// Restores cached trailing text signatures onto the assistant turns they
+/// came from, in the same order as `body.messages`.
+fn restored_text_signatures(body: &MessagesRequest, wire: &GeminiWire<'_>) -> Vec<Option<String>> {
+    let mut prefix = String::new();
+    let mut out = Vec::with_capacity(body.messages.len());
+    for message in &body.messages {
+        let signature = if message.role == "assistant" {
+            let text = reply_text(&message.content);
+            if text.is_empty() {
+                None
+            } else {
+                wire.store
+                    .restore_trailing_text_signature(wire.model, wire.system, &prefix, &text)
+            }
+        } else {
+            None
+        };
+        out.push(signature);
+        prefix = extend_history_hash(&prefix, message);
+    }
+    out
+}
+
+/// Anthropic `tool_choice` mapped to Gemini's `functionCallingConfig`.
+fn gemini_tool_config(body: &MessagesRequest, declared: &HashSet<String>) -> Option<Value> {
+    let choice = body.extra.get("tool_choice")?;
+    let (kind, name) = match choice {
+        Value::String(kind) => (kind.as_str(), None),
+        Value::Object(map) => (
+            map.get("type").and_then(Value::as_str).unwrap_or(""),
+            map.get("name").and_then(Value::as_str),
+        ),
+        _ => return None,
+    };
+    match kind {
+        "tool" => {
+            let name = name?;
+            declared
+                .contains(name)
+                .then(|| json!({ "mode": "ANY", "allowedFunctionNames": [name] }))
+        }
+        "any" | "required" => Some(json!({ "mode": "ANY" })),
+        "none" => Some(json!({ "mode": "NONE" })),
+        "auto" => Some(json!({ "mode": "AUTO" })),
+        _ => None,
+    }
+}
+
+fn stop_sequences(body: &MessagesRequest) -> Option<Vec<String>> {
+    let mut merged: Vec<String> = Vec::new();
+    let list = body.extra.get("stop_sequences").and_then(Value::as_array)?;
+    for sequence in list {
+        let Some(sequence) = sequence.as_str().filter(|sequence| !sequence.is_empty()) else {
+            continue;
+        };
+        if !merged.iter().any(|existing| existing == sequence) {
+            merged.push(sequence.to_string());
+        }
+        if merged.len() == MAX_STOP_SEQUENCES {
+            break;
+        }
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+/// The version digits after `gemini-`, such as `4` or `2.5`.
+fn gemini_version(model: &str) -> Option<String> {
+    let lower = model.to_lowercase();
+    let rest = lower.split("gemini-").nth(1)?;
+    let mut version = String::new();
+    for (index, ch) in rest.chars().enumerate() {
+        if ch.is_ascii_digit() || (ch == '.' && index > 0 && !version.ends_with('.')) {
+            version.push(ch);
+        } else {
+            break;
+        }
+    }
+    let version = version.trim_end_matches('.');
+    if version.is_empty() {
+        None
+    } else {
+        Some(version.to_string())
+    }
+}
+
+fn is_thinking_model(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    if lower.contains("thinking") {
+        return true;
+    }
+    gemini_version(model)
+        .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+}
+
+fn clamp_gemini_thinking_budget(model: &str, requested: Option<u64>) -> u64 {
+    let requested = requested.unwrap_or(GEMINI_DEFAULT_THINKING_BUDGET);
+    let max = match gemini_version(model).as_deref() {
+        Some("2.5") => 24_576,
+        _ => GEMINI_DEFAULT_THINKING_BUDGET_LIMIT,
+    };
+    requested.min(max)
+}
+
+fn gemini_thinking_config(body: &MessagesRequest, model: &str, max_tokens: u32) -> (Value, u32) {
+    let thinking = body.extra.get("thinking");
+    let budget_tokens = thinking
+        .and_then(|value| value.get("budget_tokens"))
+        .and_then(Value::as_u64);
+    let thinking_type = thinking
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str);
+    let requested_max = body.max_tokens.filter(|value| *value > 0);
+    // Callers asking for a small answer with no explicit budget get minimal
+    // thinking, so thinking cannot spend the whole max_tokens and leave no text.
+    let budget = match budget_tokens {
+        Some(budget) => clamp_gemini_thinking_budget(model, Some(budget)),
+        None if requested_max.is_some_and(|max| max <= 1024) => 32,
+        None => clamp_gemini_thinking_budget(model, None),
+    };
+    let include_thoughts = thinking_type == Some("enabled")
+        || budget_tokens.is_some()
+        || requested_max.is_none_or(|max| max > 256);
+    let adjusted = if u64::from(max_tokens) <= budget {
+        (budget + u64::from(max_tokens.max(8192))).min(u64::from(GEMINI_MAX_OUTPUT_TOKENS)) as u32
+    } else {
+        max_tokens
+    };
+    (
+        json!({
+            "includeThoughts": include_thoughts,
+            "thinkingBudget": budget
+        }),
+        adjusted,
+    )
+}
+
+const OUTPUT_SCHEMA_TYPES: [&str; 6] =
+    ["object", "array", "string", "number", "integer", "boolean"];
+const OUTPUT_SCHEMA_KEYS: [&str; 8] = [
+    "type",
+    "description",
+    "title",
+    "properties",
+    "required",
+    "items",
+    "enum",
+    "additionalProperties",
+];
+
+/// Cloud Code takes the older Gemini `responseSchema`, not
+/// `responseJsonSchema`. Only the subset observed to work is translated;
+/// streaming drops an unsupported format instead of failing Claude Code's
+/// side queries.
+fn gemini_output_schema(body: &MessagesRequest) -> anyhow::Result<Option<Value>> {
+    let Some(format) = body
+        .extra
+        .get("output_config")
+        .and_then(|config| config.get("format"))
+    else {
+        return Ok(None);
+    };
+    if format.is_null() {
+        return Ok(None);
+    }
+    match strict_output_schema(body, format) {
+        Ok(schema) => Ok(Some(schema)),
+        Err(_) if body.stream => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn strict_output_schema(body: &MessagesRequest, format: &Value) -> anyhow::Result<Value> {
+    let unsupported = |reason: &str| {
+        anyhow::anyhow!(
+            "output_config is unsupported for this Gemini request on Cloud Code ({reason}); use a schema-in-prompt or native JSON Schema-capable provider"
+        )
+    };
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return Err(unsupported("unknown format"));
+    }
+    if body
+        .extra
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return Err(unsupported(
+            "native tools with structured output not verified",
+        ));
+    }
+    let schema = format
+        .get("schema")
+        .ok_or_else(|| unsupported("invalid or too deep schema"))?;
+    translate_output_schema(schema, 0).map_err(unsupported)
+}
+
+fn translate_output_schema(schema: &Value, depth: usize) -> Result<Value, &'static str> {
+    let map = schema.as_object().ok_or("invalid or too deep schema")?;
+    if depth > 40 {
+        return Err("invalid or too deep schema");
+    }
+    if map
+        .keys()
+        .any(|key| !OUTPUT_SCHEMA_KEYS.contains(&key.as_str()))
+    {
+        return Err("unsupported JSON Schema keyword");
+    }
+    let ty = map
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|ty| OUTPUT_SCHEMA_TYPES.contains(ty))
+        .ok_or("unsupported JSON Schema type")?;
+    let mut out = Map::new();
+    out.insert("type".to_string(), Value::String(ty.to_ascii_uppercase()));
+    if let Some(description) = map.get("description").and_then(Value::as_str) {
+        out.insert(
+            "description".to_string(),
+            Value::String(description.to_string()),
+        );
+    }
+    if let Some(values) = map.get("enum") {
+        let values = values.as_array().ok_or("unsupported enum")?;
+        if ty != "string"
+            || values.is_empty()
+            || values.iter().any(|value| value.as_str().is_none())
+        {
+            return Err("unsupported enum");
+        }
+        out.insert("enum".to_string(), Value::Array(values.clone()));
+    }
+    match ty {
+        "object" => {
+            let properties = map
+                .get("properties")
+                .and_then(Value::as_object)
+                .filter(|properties| !properties.is_empty())
+                .ok_or("object requires declared properties")?;
+            if let Some(additional) = map.get("additionalProperties")
+                && additional.as_bool() != Some(false)
+            {
+                return Err("unsupported additionalProperties");
+            }
+            let mut translated = Map::new();
+            for (name, property) in properties {
+                translated.insert(name.clone(), translate_output_schema(property, depth + 1)?);
+            }
+            out.insert("properties".to_string(), Value::Object(translated));
+            if let Some(required) = map.get("required") {
+                let names = required.as_array().ok_or("invalid required properties")?;
+                let mut kept = Vec::new();
+                for name in names {
+                    let name = name
+                        .as_str()
+                        .filter(|name| properties.contains_key(*name))
+                        .ok_or("invalid required properties")?;
+                    kept.push(Value::String(name.to_string()));
+                }
+                out.insert("required".to_string(), Value::Array(kept));
+            }
+            if map.contains_key("items") {
+                return Err("object has items");
+            }
+        }
+        "array" => {
+            if map.contains_key("properties")
+                || map.contains_key("required")
+                || map.contains_key("additionalProperties")
+            {
+                return Err("array has object constraints");
+            }
+            let items = map.get("items").ok_or("invalid or too deep schema")?;
+            out.insert(
+                "items".to_string(),
+                translate_output_schema(items, depth + 1)?,
+            );
+        }
+        _ => {
+            if ["properties", "required", "items", "additionalProperties"]
+                .iter()
+                .any(|key| map.contains_key(*key))
+            {
+                return Err("incompatible schema constraints");
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
 /// Builds the `functionResponse` part and any sibling `inlineData` image parts
 /// for a tool result. Keeping base64 images out of `response.result` avoids
 /// turning a screenshot into hundreds of thousands of text tokens.
-fn tool_result_parts(tool_use_id: &str, name: &str, content: &Value, is_error: bool) -> Vec<Value> {
+fn tool_result_parts(
+    tool_use_id: &str,
+    name: &str,
+    content: &Value,
+    is_error: bool,
+    gemini_shapes: bool,
+) -> Vec<Value> {
     let mut texts = Vec::new();
     let mut images = Vec::new();
     match content {
@@ -237,15 +735,24 @@ fn tool_result_parts(tool_use_id: &str, name: &str, content: &Value, is_error: b
             }
         }
     }
+    let text = texts.join("\n");
+    // Gemini reads an "error" key in functionResponse.response as the failure
+    // details. Claude keeps the plain result shape Cloud Code passes through.
+    let response = if gemini_shapes {
+        if is_error {
+            json!({ "error": text })
+        } else {
+            json!({ "result": text })
+        }
+    } else {
+        json!({ "result": text, "is_error": is_error })
+    };
     let mut out = Vec::with_capacity(1 + images.len());
     out.push(json!({
         "functionResponse": {
             "id": tool_use_id,
             "name": name,
-            "response": {
-                "result": texts.join("\n"),
-                "is_error": is_error
-            }
+            "response": response
         }
     }));
     out.extend(images);
@@ -607,11 +1114,69 @@ fn clean_json_schema(value: &Value) -> Value {
     Value::Object(out)
 }
 
+const FILTER_FINISH_REASONS: [&str; 8] = [
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+];
+
+fn is_filter_finish_reason(reason: &str) -> bool {
+    FILTER_FINISH_REASONS.contains(&reason)
+}
+
+fn has_prompt_block(root: &Value) -> bool {
+    root.pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.is_empty())
+}
+
+/// Token counts from a Google `usageMetadata`. Antigravity's prompt count
+/// includes cached tokens; Anthropic's `input_tokens` does not. Thinking
+/// tokens are billed as output.
+#[derive(Default, Clone, Copy)]
+struct GoogleUsage {
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    candidates_tokens: u64,
+    thoughts_tokens: u64,
+}
+
+impl GoogleUsage {
+    fn read(&mut self, usage: &Value) {
+        if let Some(value) = usage.get("promptTokenCount").and_then(Value::as_u64) {
+            self.prompt_tokens = value;
+        }
+        if let Some(value) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
+            self.cached_tokens = value;
+        }
+        if let Some(value) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
+            self.candidates_tokens = value;
+        }
+        if let Some(value) = usage.get("thoughtsTokenCount").and_then(Value::as_u64) {
+            self.thoughts_tokens = value;
+        }
+    }
+
+    fn input_tokens(self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+
+    fn output_tokens(self) -> u64 {
+        self.candidates_tokens + self.thoughts_tokens
+    }
+}
+
 pub fn accumulate_response(
     provider: &str,
     bytes: &[u8],
     message_id: &str,
     requested_model: &str,
+    signature_context: Option<&ReplySignatureContext>,
 ) -> anyhow::Result<Value> {
     let chunks: Vec<Value> = if let Ok(single) = serde_json::from_slice::<Value>(bytes) {
         if let Some(arr) = single.as_array() {
@@ -633,25 +1198,24 @@ pub fn accumulate_response(
         out
     };
 
+    let mut thinking_blocks: Vec<Value> = Vec::new();
     let mut text_acc = String::new();
-    let mut thinking_acc = String::new();
     let mut tool_uses = Vec::new();
-    let mut finish_reason = "end_turn";
-    let mut input_tokens = 0_u64;
-    let mut output_tokens = 0_u64;
+    let mut finish_reason: Option<String> = None;
+    let mut filtered = false;
+    let mut usage = GoogleUsage::default();
+    let mut trailing_signature: Option<String> = None;
 
     for chunk in &chunks {
         let root = chunk.get("response").unwrap_or(chunk);
         if let Some(error) = root.get("error").filter(|error| !error.is_null()) {
             return Err(crate::providers::upstream_error::from_stream(error, provider).into());
         }
-        if let Some(usage) = root.get("usageMetadata") {
-            if let Some(inp) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                input_tokens = inp;
-            }
-            if let Some(out) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                output_tokens = out;
-            }
+        if let Some(metadata) = root.get("usageMetadata") {
+            usage.read(metadata);
+        }
+        if has_prompt_block(root) {
+            filtered = true;
         }
         let Some(candidate) = root
             .get("candidates")
@@ -660,10 +1224,11 @@ pub fn accumulate_response(
         else {
             continue;
         };
-        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
-            && reason == "MAX_TOKENS"
-        {
-            finish_reason = "max_tokens";
+        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            if is_filter_finish_reason(reason) {
+                filtered = true;
+            }
+            finish_reason = Some(reason.to_string());
         }
         if let Some(parts) = candidate
             .pointer("/content/parts")
@@ -671,35 +1236,75 @@ pub fn accumulate_response(
         {
             for part in parts {
                 if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                    if let Some(t) = part.get("text").and_then(Value::as_str) {
-                        thinking_acc.push_str(t);
+                    let signature = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if signature.len() >= MIN_SIGNATURE_LENGTH
+                        && let Some(context) = signature_context
+                    {
+                        context
+                            .store
+                            .cache_signature_family(signature, SignatureFamily::Gemini);
                     }
-                } else if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    text_acc.push_str(t);
+                    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                    thinking_blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": text,
+                        "signature": signature
+                    }));
+                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if let Some(signature) = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH)
+                    {
+                        trailing_signature = Some(signature.to_string());
+                    }
+                    text_acc.push_str(text);
                 } else if let Some(call) = part.get("functionCall")
                     && let Some(name) = call.get("name").and_then(Value::as_str)
                 {
                     let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
-                    tool_uses.push(json!({
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()));
+                    let signature = part
+                        .get("thoughtSignature")
+                        .and_then(Value::as_str)
+                        .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH);
+                    let mut block = json!({
                         "type": "tool_use",
                         "id": id,
                         "name": name,
                         "input": args
-                    }));
+                    });
+                    if let Some(signature) = signature {
+                        block["thoughtSignature"] = Value::String(signature.to_string());
+                        if let Some(context) = signature_context {
+                            context.store.cache_tool_signature(&id, signature);
+                        }
+                    }
+                    tool_uses.push(block);
                 }
             }
         }
     }
 
-    let mut content = Vec::new();
-    if !thinking_acc.is_empty() {
-        content.push(json!({
-            "type": "thinking",
-            "thinking": thinking_acc,
-            "signature": "google-thought"
-        }));
+    if let (Some(signature), Some(context)) = (trailing_signature.as_deref(), signature_context) {
+        context.store.cache_trailing_text_signature(
+            &context.model,
+            context.system.as_ref(),
+            &context.history_hash,
+            &text_acc,
+            signature,
+        );
     }
+
+    let mut content = thinking_blocks;
     if !text_acc.is_empty() || (content.is_empty() && tool_uses.is_empty()) {
         content.push(json!({
             "type": "text",
@@ -708,9 +1313,15 @@ pub fn accumulate_response(
     }
     let has_tools = !tool_uses.is_empty();
     content.extend(tool_uses);
-    if has_tools {
-        finish_reason = "tool_use";
-    }
+    let stop_reason = if has_tools || finish_reason.as_deref() == Some("TOOL_USE") {
+        "tool_use"
+    } else if finish_reason.as_deref() == Some("MAX_TOKENS") {
+        "max_tokens"
+    } else if filtered {
+        "refusal"
+    } else {
+        "end_turn"
+    };
 
     Ok(json!({
         "id": message_id,
@@ -718,41 +1329,59 @@ pub fn accumulate_response(
         "role": "assistant",
         "model": requested_model,
         "content": content,
-        "stop_reason": finish_reason,
+        "stop_reason": stop_reason,
         "stop_sequence": Value::Null,
         "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens
+            "input_tokens": usage.input_tokens(),
+            "output_tokens": usage.output_tokens(),
+            "cache_read_input_tokens": usage.cached_tokens,
+            "cache_creation_input_tokens": 0
         }
     }))
 }
 
-pub fn stream_body<S, E>(
-    upstream: S,
-    provider_name: &'static str,
-    message_id: String,
-    requested_model: String,
-    monitor: Option<MonitorHandle>,
-    req_id: String,
-    traffic: Option<Arc<TrafficCapture>>,
-) -> Body
+/// Everything a translated Google stream needs beyond the upstream bytes.
+pub struct StreamInfo {
+    pub provider_name: &'static str,
+    pub message_id: String,
+    pub requested_model: String,
+    pub signature_context: Option<ReplySignatureContext>,
+    pub monitor: Option<MonitorHandle>,
+    pub req_id: String,
+    pub traffic: Option<Arc<TrafficCapture>>,
+}
+
+pub fn stream_body<S, E>(upstream: S, info: StreamInfo) -> Body
 where
     S: futures_util::Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: Send + 'static,
 {
+    let StreamInfo {
+        provider_name,
+        message_id,
+        requested_model,
+        signature_context,
+        monitor,
+        req_id,
+        traffic,
+    } = info;
     let state = GoogleStreamState {
         upstream,
         provider_name,
         decoder: SseDecoder::default(),
         message_id,
         requested_model,
+        signature_context,
         started: false,
-        text_block_open: false,
+        open_block: None,
+        thinking_signature: String::new(),
         next_index: 0,
         saw_tool_use: false,
-        finish_reason: "end_turn",
-        input_tokens: 0,
-        output_tokens: 0,
+        finish_reason: None,
+        filtered: false,
+        trailing_text_signature: None,
+        accumulated_text: String::new(),
+        usage: GoogleUsage::default(),
         terminal: false,
         monitor,
         req_id,
@@ -769,19 +1398,29 @@ where
     Body::from_stream(stream)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenBlock {
+    Thinking,
+    Text,
+}
+
 struct GoogleStreamState<S> {
     upstream: S,
     provider_name: &'static str,
     decoder: SseDecoder,
     message_id: String,
     requested_model: String,
+    signature_context: Option<ReplySignatureContext>,
     started: bool,
-    text_block_open: bool,
+    open_block: Option<OpenBlock>,
+    thinking_signature: String,
     next_index: usize,
     saw_tool_use: bool,
-    finish_reason: &'static str,
-    input_tokens: u64,
-    output_tokens: u64,
+    finish_reason: Option<String>,
+    filtered: bool,
+    trailing_text_signature: Option<String>,
+    accumulated_text: String,
+    usage: GoogleUsage,
     terminal: bool,
     monitor: Option<MonitorHandle>,
     req_id: String,
@@ -849,39 +1488,86 @@ where
                     )));
                 }
                 None => {
-                    self.terminal = true;
-                    let _ = self.decoder.finish();
-                    if !self.started {
-                        return Some(Bytes::from(stream_error(
-                            "api_error",
-                            &format!(
-                                "{} stream ended before sending any data",
-                                self.provider_name
-                            ),
-                        )));
-                    }
                     let mut out = Vec::new();
-                    if self.text_block_open {
-                        emit_sse(
-                            &mut out,
-                            "content_block_stop",
-                            &json!({ "type": "content_block_stop", "index": self.next_index }),
-                        );
-                        self.text_block_open = false;
-                        self.next_index += 1;
+                    match self.decoder.finish_events() {
+                        Ok(events) => {
+                            for event in events {
+                                if event.data.trim().is_empty() || event.data.trim() == "[DONE]" {
+                                    continue;
+                                }
+                                let Ok(frame) = serde_json::from_str::<Value>(&event.data) else {
+                                    self.terminal = true;
+                                    return Some(Bytes::from(stream_error(
+                                        "api_error",
+                                        &format!(
+                                            "{} returned malformed JSON in SSE",
+                                            self.provider_name
+                                        ),
+                                    )));
+                                };
+                                if let Some(capture) = self.stream_capture.as_mut() {
+                                    capture.upstream_event(event.event.as_deref(), &frame);
+                                }
+                                self.translate_frame(&frame, &mut out);
+                                if self.terminal {
+                                    return Some(Bytes::from(out));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.terminal = true;
+                            return Some(Bytes::from(stream_error(
+                                "api_error",
+                                &format!("{} stream decode failed: {err}", self.provider_name),
+                            )));
+                        }
                     }
-                    let stop_reason = if self.saw_tool_use {
-                        "tool_use"
-                    } else {
-                        self.finish_reason
-                    };
+                    if !self.started {
+                        // A filtered reply with no content is a refusal, not an
+                        // empty reply: retrying would be blocked again.
+                        if self.filtered
+                            && !self.saw_tool_use
+                            && self.finish_reason.as_deref() != Some("MAX_TOKENS")
+                        {
+                            self.ensure_started(&mut out);
+                        } else {
+                            self.terminal = true;
+                            return Some(Bytes::from(stream_error(
+                                "api_error",
+                                &format!(
+                                    "{} stream ended before sending any data",
+                                    self.provider_name
+                                ),
+                            )));
+                        }
+                    }
+                    self.terminal = true;
+                    self.close_block(&mut out);
+                    if let (Some(signature), Some(context)) = (
+                        self.trailing_text_signature.take(),
+                        self.signature_context.as_ref(),
+                    ) {
+                        context.store.cache_trailing_text_signature(
+                            &context.model,
+                            context.system.as_ref(),
+                            &context.history_hash,
+                            &self.accumulated_text,
+                            &signature,
+                        );
+                    }
+                    let stop_reason = self.stop_reason();
                     emit_sse(
                         &mut out,
                         "message_delta",
                         &json!({
                             "type": "message_delta",
                             "delta": { "stop_reason": stop_reason, "stop_sequence": Value::Null },
-                            "usage": { "output_tokens": self.output_tokens }
+                            "usage": {
+                                "input_tokens": self.usage.input_tokens(),
+                                "output_tokens": self.usage.output_tokens(),
+                                "cache_read_input_tokens": self.usage.cached_tokens,
+                                "cache_creation_input_tokens": 0
+                            }
                         }),
                     );
                     emit_sse(&mut out, "message_stop", &json!({ "type": "message_stop" }));
@@ -893,8 +1579,9 @@ where
                             json!({
                                 "stop_reason": stop_reason,
                                 "usage": {
-                                    "input_tokens": self.input_tokens,
-                                    "output_tokens": self.output_tokens
+                                    "input_tokens": self.usage.input_tokens(),
+                                    "output_tokens": self.usage.output_tokens(),
+                                    "cache_read_input_tokens": self.usage.cached_tokens
                                 }
                             }),
                         );
@@ -902,13 +1589,25 @@ where
                     if let Some(monitor) = self.monitor.as_ref() {
                         monitor.usage_updated(
                             &self.req_id,
-                            Some(self.input_tokens),
-                            Some(self.output_tokens),
+                            Some(self.usage.input_tokens()),
+                            Some(self.usage.output_tokens()),
                         );
                     }
                     return Some(Bytes::from(out));
                 }
             }
+        }
+    }
+
+    fn stop_reason(&self) -> &'static str {
+        if self.saw_tool_use {
+            "tool_use"
+        } else if self.finish_reason.as_deref() == Some("MAX_TOKENS") {
+            "max_tokens"
+        } else if self.filtered {
+            "refusal"
+        } else {
+            "end_turn"
         }
     }
 
@@ -929,13 +1628,40 @@ where
                         "stop_reason": Value::Null,
                         "stop_sequence": Value::Null,
                         "usage": {
-                            "input_tokens": self.input_tokens,
-                            "output_tokens": 0
+                            "input_tokens": self.usage.input_tokens(),
+                            "output_tokens": 0,
+                            "cache_read_input_tokens": self.usage.cached_tokens,
+                            "cache_creation_input_tokens": 0
                         }
                     }
                 }),
             );
         }
+    }
+
+    fn close_block(&mut self, out: &mut Vec<u8>) {
+        let Some(block) = self.open_block.take() else {
+            return;
+        };
+        let index = self.next_index.saturating_sub(1);
+        if block == OpenBlock::Thinking && !self.thinking_signature.is_empty() {
+            let signature = std::mem::take(&mut self.thinking_signature);
+            emit_sse(
+                out,
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": { "type": "signature_delta", "signature": signature }
+                }),
+            );
+        }
+        self.thinking_signature.clear();
+        emit_sse(
+            out,
+            "content_block_stop",
+            &json!({ "type": "content_block_stop", "index": index }),
+        );
     }
 
     fn translate_frame(&mut self, frame: &Value, out: &mut Vec<u8>) {
@@ -946,15 +1672,12 @@ where
             self.terminal = true;
             return;
         }
-        if let Some(usage) = root.get("usageMetadata") {
-            if let Some(inp) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-                self.input_tokens = inp;
-            }
-            if let Some(outp) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-                self.output_tokens = outp;
-            }
+        if let Some(metadata) = root.get("usageMetadata") {
+            self.usage.read(metadata);
         }
-        self.ensure_started(out);
+        if has_prompt_block(root) {
+            self.filtered = true;
+        }
         let Some(candidate) = root
             .get("candidates")
             .and_then(Value::as_array)
@@ -962,10 +1685,11 @@ where
         else {
             return;
         };
-        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
-            && reason == "MAX_TOKENS"
-        {
-            self.finish_reason = "max_tokens";
+        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
+            if is_filter_finish_reason(reason) {
+                self.filtered = true;
+            }
+            self.finish_reason = Some(reason.to_string());
         }
         let Some(parts) = candidate
             .pointer("/content/parts")
@@ -973,109 +1697,128 @@ where
         else {
             return;
         };
+        if parts.is_empty() {
+            return;
+        }
+        self.ensure_started(out);
         for part in parts {
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                if let Some(text) = part.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    if self.text_block_open {
-                        emit_sse(
-                            out,
-                            "content_block_stop",
-                            &json!({ "type": "content_block_stop", "index": self.next_index }),
-                        );
-                        self.text_block_open = false;
-                        self.next_index += 1;
-                    }
-                    let idx = self.next_index;
+                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                let signature = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.open_block != Some(OpenBlock::Thinking) {
+                    self.close_block(out);
+                    self.open_block = Some(OpenBlock::Thinking);
+                    self.thinking_signature.clear();
+                    let index = self.next_index;
                     self.next_index += 1;
                     emit_sse(
                         out,
                         "content_block_start",
                         &json!({
                             "type": "content_block_start",
-                            "index": idx,
+                            "index": index,
                             "content_block": { "type": "thinking", "thinking": "" }
                         }),
                     );
+                }
+                if signature.len() >= MIN_SIGNATURE_LENGTH {
+                    self.thinking_signature = signature.to_string();
+                    if let Some(context) = self.signature_context.as_ref() {
+                        context
+                            .store
+                            .cache_signature_family(signature, SignatureFamily::Gemini);
+                    }
+                }
+                if !text.is_empty() {
+                    let index = self.next_index.saturating_sub(1);
                     emit_sse(
                         out,
                         "content_block_delta",
                         &json!({
                             "type": "content_block_delta",
-                            "index": idx,
+                            "index": index,
                             "delta": { "type": "thinking_delta", "thinking": text }
                         }),
                     );
-                    emit_sse(
-                        out,
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "signature_delta", "signature": "google-thought" }
-                        }),
-                    );
-                    emit_sse(
-                        out,
-                        "content_block_stop",
-                        &json!({ "type": "content_block_stop", "index": idx }),
-                    );
                 }
             } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    if !self.text_block_open {
-                        self.text_block_open = true;
-                        emit_sse(
-                            out,
-                            "content_block_start",
-                            &json!({
-                                "type": "content_block_start",
-                                "index": self.next_index,
-                                "content_block": { "type": "text", "text": "" }
-                            }),
-                        );
-                    }
+                if let Some(signature) = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH)
+                {
+                    self.trailing_text_signature = Some(signature.to_string());
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                self.accumulated_text.push_str(text);
+                if self.open_block != Some(OpenBlock::Text) {
+                    self.close_block(out);
+                    self.open_block = Some(OpenBlock::Text);
+                    let index = self.next_index;
+                    self.next_index += 1;
                     emit_sse(
                         out,
-                        "content_block_delta",
+                        "content_block_start",
                         &json!({
-                            "type": "content_block_delta",
-                            "index": self.next_index,
-                            "delta": { "type": "text_delta", "text": text }
+                            "type": "content_block_start",
+                            "index": index,
+                            "content_block": { "type": "text", "text": "" }
                         }),
                     );
                 }
+                let index = self.next_index.saturating_sub(1);
+                emit_sse(
+                    out,
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": { "type": "text_delta", "text": text }
+                    }),
+                );
             } else if let Some(call) = part.get("functionCall")
                 && let Some(name) = call.get("name").and_then(Value::as_str)
             {
-                if self.text_block_open {
-                    emit_sse(
-                        out,
-                        "content_block_stop",
-                        &json!({ "type": "content_block_stop", "index": self.next_index }),
-                    );
-                    self.text_block_open = false;
-                    self.next_index += 1;
-                }
-                let idx = self.next_index;
-                self.next_index += 1;
+                self.close_block(out);
                 self.saw_tool_use = true;
-                let id = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("toolu_{}", uuid::Uuid::new_v4().simple()));
                 let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                 let partial_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                let index = self.next_index;
+                self.next_index += 1;
+                let signature = part
+                    .get("thoughtSignature")
+                    .and_then(Value::as_str)
+                    .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH);
+                let mut content_block = json!({
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": {}
+                });
+                if let Some(signature) = signature {
+                    content_block["thoughtSignature"] = Value::String(signature.to_string());
+                    if let Some(context) = self.signature_context.as_ref() {
+                        context.store.cache_tool_signature(&id, signature);
+                    }
+                }
                 emit_sse(
                     out,
                     "content_block_start",
                     &json!({
                         "type": "content_block_start",
-                        "index": idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": id,
-                            "name": name,
-                            "input": {}
-                        }
+                        "index": index,
+                        "content_block": content_block
                     }),
                 );
                 emit_sse(
@@ -1083,7 +1826,7 @@ where
                     "content_block_delta",
                     &json!({
                         "type": "content_block_delta",
-                        "index": idx,
+                        "index": index,
                         "delta": {
                             "type": "input_json_delta",
                             "partial_json": partial_json
@@ -1093,7 +1836,37 @@ where
                 emit_sse(
                     out,
                     "content_block_stop",
-                    &json!({ "type": "content_block_stop", "index": idx }),
+                    &json!({ "type": "content_block_stop", "index": index }),
+                );
+            } else if let Some(inline) = part.get("inlineData") {
+                self.close_block(out);
+                let media_type = inline
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let data = inline.get("data").and_then(Value::as_str).unwrap_or("");
+                let index = self.next_index;
+                self.next_index += 1;
+                emit_sse(
+                    out,
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": index,
+                        "content_block": {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data
+                            }
+                        }
+                    }),
+                );
+                emit_sse(
+                    out,
+                    "content_block_stop",
+                    &json!({ "type": "content_block_stop", "index": index }),
                 );
             }
         }
@@ -1103,6 +1876,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anthropic::schema::Message;
+    use crate::providers::gemini_signatures::history_hash;
 
     #[tokio::test]
     async fn google_errors_never_become_empty_successful_answers() {
@@ -1114,6 +1889,7 @@ mod tests {
             &serde_json::to_vec(&error).unwrap(),
             "msg",
             "gemini",
+            None,
         )
         .unwrap_err();
         let failure = crate::providers::upstream_error::carried(&buffered).unwrap();
@@ -1122,12 +1898,15 @@ mod tests {
             futures_util::stream::iter([Ok::<_, ()>(Bytes::from(format!("data: {error}\n\n")))]);
         let body = stream_body(
             input,
-            "Gemini",
-            "msg".into(),
-            "gemini".into(),
-            None,
-            "test".into(),
-            None,
+            StreamInfo {
+                provider_name: "Gemini",
+                message_id: "msg".into(),
+                requested_model: "gemini".into(),
+                signature_context: None,
+                monitor: None,
+                req_id: "test".into(),
+                traffic: None,
+            },
         );
         let output = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(output.contains("rate_limit_error") && output.contains("slow down"));
@@ -1267,7 +2046,8 @@ mod tests {
             "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5}
         }))
         .unwrap();
-        let acc = accumulate_response("Gemini", &upstream, "msg_1", "gemini-4-argon").unwrap();
+        let acc =
+            accumulate_response("Gemini", &upstream, "msg_1", "gemini-4-argon", None).unwrap();
         assert_eq!(acc["stop_reason"], "tool_use");
         assert_eq!(acc["usage"]["input_tokens"], 12);
         assert_eq!(acc["usage"]["output_tokens"], 5);
@@ -1440,5 +2220,455 @@ mod tests {
             parts[1],
             json!({"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}})
         );
+    }
+
+    fn sig(ch: char) -> String {
+        std::iter::repeat_n(ch, 60).collect()
+    }
+
+    fn gemini_request(body: Value) -> MessagesRequest {
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn gemini_request_carries_thinking_config_signatures_and_tool_choice() {
+        let store = SignatureStore::in_memory();
+        let thinking_sig = sig('t');
+        store.cache_signature_family(&thinking_sig, SignatureFamily::Gemini);
+        let tool_sig = sig('u');
+        store.cache_tool_signature("toolu_call", &tool_sig);
+        let unknown_sig = sig('x');
+        let body = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "max_tokens": 4000,
+            "thinking": {"type": "enabled", "budget_tokens": 5000},
+            "stop_sequences": ["a", "b", "a", "c", "d", "e", "f"],
+            "tool_choice": {"type": "tool", "name": "bash"},
+            "tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "planned", "signature": thinking_sig.clone()},
+                    {"type": "thinking", "thinking": "foreign", "signature": unknown_sig},
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_use", "id": "toolu_call", "name": "bash", "input": {"cmd": "ls"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_call", "is_error": true, "content": "boom"}
+                ]}
+            ]
+        }));
+        let system = json!("sys");
+        let prepared = prepare_request_with(
+            &body,
+            ToolSchemas::OpenApi,
+            Some(GeminiWire {
+                store: &store,
+                model: "gemini-4-argon-high",
+                system: Some(&system),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 5000})
+        );
+        assert_eq!(prepared["generationConfig"]["maxOutputTokens"], 13192);
+        assert_eq!(
+            prepared["generationConfig"]["stopSequences"],
+            json!(["a", "b", "c", "d", "e"])
+        );
+        assert_eq!(
+            prepared["toolConfig"]["functionCallingConfig"],
+            json!({"mode": "ANY", "allowedFunctionNames": ["bash"]})
+        );
+        let parts = prepared["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            parts[0],
+            json!({"text": "planned", "thought": true, "thoughtSignature": thinking_sig})
+        );
+        assert_eq!(parts[1]["text"], "running");
+        assert_eq!(parts[2]["thoughtSignature"], tool_sig.as_str());
+        assert_eq!(parts[2]["functionCall"]["id"], "toolu_call");
+        let response = &prepared["contents"][2]["parts"][0]["functionResponse"]["response"];
+        assert_eq!(response, &json!({"error": "boom"}));
+    }
+
+    #[test]
+    fn gemini_small_requests_get_minimal_thinking_and_output_is_capped() {
+        let store = SignatureStore::in_memory();
+        let system = json!("s");
+        let wire = |model: &'static str| GeminiWire {
+            store: &store,
+            model,
+            system: Some(&system),
+        };
+        let small = gemini_request(json!({
+            "model": "gemini-3.8-flash-low",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let prepared = prepare_request_with(
+            &small,
+            ToolSchemas::OpenApi,
+            Some(wire("gemini-3.8-flash-low")),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 32})
+        );
+        assert_eq!(prepared["generationConfig"]["maxOutputTokens"], 1024);
+
+        let tiny = gemini_request(json!({
+            "model": "gemini-3.8-flash-low",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let prepared = prepare_request_with(
+            &tiny,
+            ToolSchemas::OpenApi,
+            Some(wire("gemini-3.8-flash-low")),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            false
+        );
+
+        let huge = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "max_tokens": 200000,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let prepared = prepare_request_with(
+            &huge,
+            ToolSchemas::OpenApi,
+            Some(wire("gemini-4-argon-high")),
+        )
+        .unwrap();
+        assert_eq!(prepared["generationConfig"]["maxOutputTokens"], 65536);
+        assert_eq!(
+            prepared["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 16000})
+        );
+        assert_eq!(
+            clamp_gemini_thinking_budget("gemini-2.5-pro", Some(50000)),
+            24576
+        );
+        assert_eq!(
+            clamp_gemini_thinking_budget("gemini-3.8-flash", Some(500000)),
+            128000
+        );
+    }
+
+    #[test]
+    fn gemini_unsigned_function_calls_get_the_skip_signature() {
+        let store = SignatureStore::in_memory();
+        let body = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "call_a", "name": "x", "input": {}},
+                    {"type": "tool_use", "id": "call_b", "name": "y", "input": {}}
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_a", "content": "ok"}]}
+            ]
+        }));
+        let prepared = prepare_request_with(
+            &body,
+            ToolSchemas::OpenApi,
+            Some(GeminiWire {
+                store: &store,
+                model: "gemini-4-argon-high",
+                system: None,
+            }),
+        )
+        .unwrap();
+        for part in prepared["contents"][1]["parts"].as_array().unwrap() {
+            assert_eq!(part["thoughtSignature"], SKIP_THOUGHT_SIGNATURE);
+        }
+        assert_eq!(
+            prepared["contents"][2]["parts"][0]["functionResponse"]["response"],
+            json!({"result": "ok"})
+        );
+    }
+
+    #[test]
+    fn gemini_replays_trailing_text_signatures_from_the_signature_store() {
+        let store = SignatureStore::in_memory();
+        let signature = sig('s');
+        let system = json!("sys");
+        let history = history_hash(&[Message::new("user", json!("Hi"))]);
+        store.cache_trailing_text_signature(
+            "gemini-4-argon-high",
+            Some(&system),
+            &history,
+            "Hello!",
+            &signature,
+        );
+        let body = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "system": "sys",
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "foreign"},
+                    {"type": "text", "text": "Hello!"}
+                ]},
+                {"role": "user", "content": "Next"}
+            ]
+        }));
+        let prepared = prepare_request_with(
+            &body,
+            ToolSchemas::OpenApi,
+            Some(GeminiWire {
+                store: &store,
+                model: "gemini-4-argon-high",
+                system: Some(&system),
+            }),
+        )
+        .unwrap();
+        let parts = prepared["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["text"], "Hello!");
+        assert_eq!(parts[0]["thoughtSignature"], signature.as_str());
+    }
+
+    #[test]
+    fn gemini_response_maps_signatures_usage_and_refusals() {
+        let store = Arc::new(SignatureStore::in_memory());
+        let context = ReplySignatureContext::from_messages(
+            store.clone(),
+            "gemini-4-argon-high",
+            Some(json!("sys")),
+            &[Message::new("user", json!("Hi"))],
+        );
+        let thinking_sig = sig('t');
+        let tool_sig = sig('u');
+        let text_sig = sig('v');
+        let upstream = serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {"parts": [
+                    {"text": "thinking...", "thought": true, "thoughtSignature": thinking_sig.clone()},
+                    {"text": "answer", "thoughtSignature": text_sig.clone()},
+                    {"functionCall": {"id": "call_1", "name": "bash", "args": {"cmd": "ls"}}, "thoughtSignature": tool_sig.clone()}
+                ]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 10,
+                "thoughtsTokenCount": 5
+            }
+        }))
+        .unwrap();
+        let acc = accumulate_response(
+            "Antigravity",
+            &upstream,
+            "msg_1",
+            "gemini-4-argon-high",
+            Some(&context),
+        )
+        .unwrap();
+        assert_eq!(acc["stop_reason"], "tool_use");
+        assert_eq!(
+            acc["usage"],
+            json!({
+                "input_tokens": 60,
+                "output_tokens": 15,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 0
+            })
+        );
+        assert_eq!(acc["content"][0]["thinking"], "thinking...");
+        assert_eq!(acc["content"][0]["signature"], thinking_sig.as_str());
+        assert_eq!(acc["content"][1]["text"], "answer");
+        assert_eq!(acc["content"][2]["id"], "call_1");
+        assert_eq!(acc["content"][2]["thoughtSignature"], tool_sig.as_str());
+        assert_eq!(
+            store.tool_signature("call_1").as_deref(),
+            Some(tool_sig.as_str())
+        );
+        assert_eq!(
+            store.signature_family(&thinking_sig),
+            Some(SignatureFamily::Gemini)
+        );
+        let history = history_hash(&[Message::new("user", json!("Hi"))]);
+        assert_eq!(
+            store.restore_trailing_text_signature(
+                "gemini-4-argon-high",
+                Some(&json!("sys")),
+                &history,
+                "answer"
+            ),
+            Some(text_sig)
+        );
+
+        let refused = json!({"candidates": [{"finishReason": "SAFETY"}]});
+        let acc = accumulate_response(
+            "Antigravity",
+            &serde_json::to_vec(&refused).unwrap(),
+            "msg_2",
+            "gemini-4-argon-high",
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc["stop_reason"], "refusal");
+        let blocked = json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}});
+        let acc = accumulate_response(
+            "Antigravity",
+            &serde_json::to_vec(&blocked).unwrap(),
+            "msg_3",
+            "gemini-4-argon-high",
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc["stop_reason"], "refusal");
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_emits_real_thinking_signatures_and_parses_the_last_event() {
+        use http_body_util::BodyExt;
+        let store = Arc::new(SignatureStore::in_memory());
+        let context = ReplySignatureContext::from_messages(
+            store.clone(),
+            "gemini-4-argon-high",
+            None,
+            &[Message::new("user", json!("Hi"))],
+        );
+        let thinking_sig = sig('t');
+        let text_sig = sig('v');
+        let tool_sig = sig('u');
+        let frame1 =
+            json!({"candidates": [{"content": {"parts": [{"text": "hm", "thought": true}]}}]});
+        let frame2 = json!({
+            "candidates": [{"content": {"parts": [
+                {"text": "!", "thought": true, "thoughtSignature": thinking_sig.clone()},
+                {"text": "hi"}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 100, "cachedContentTokenCount": 40}
+        });
+        let frame3 = json!({
+            "candidates": [{
+                "content": {"parts": [
+                    {"text": "!", "thoughtSignature": text_sig.clone()},
+                    {"functionCall": {"id": "call_9", "name": "bash", "args": {"cmd": "ls"}}, "thoughtSignature": tool_sig.clone()}
+                ]},
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 7,
+                "thoughtsTokenCount": 3
+            }
+        });
+        // The last event deliberately has no trailing newline.
+        let sse = format!("data: {frame1}\n\ndata: {frame2}\n\ndata: {frame3}");
+        let input = futures_util::stream::iter([Ok::<_, ()>(Bytes::from(sse))]);
+        let body = stream_body(
+            input,
+            StreamInfo {
+                provider_name: "Antigravity",
+                message_id: "msg_stream".into(),
+                requested_model: "gemini-4-argon-high".into(),
+                signature_context: Some(context),
+                monitor: None,
+                req_id: "test".into(),
+                traffic: None,
+            },
+        );
+        let output = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(output.contains(&thinking_sig));
+        assert!(output.contains(&tool_sig));
+        assert!(output.contains("\"stop_reason\":\"tool_use\""));
+        assert!(output.contains("\"output_tokens\":10"));
+        assert!(output.contains("\"input_tokens\":60"));
+        assert_eq!(
+            store.tool_signature("call_9").as_deref(),
+            Some(tool_sig.as_str())
+        );
+        assert_eq!(
+            store.signature_family(&thinking_sig),
+            Some(SignatureFamily::Gemini)
+        );
+        let history = history_hash(&[Message::new("user", json!("Hi"))]);
+        assert_eq!(
+            store.restore_trailing_text_signature("gemini-4-argon-high", None, &history, "hi!"),
+            Some(text_sig)
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_reports_a_filtered_reply_as_refusal() {
+        use http_body_util::BodyExt;
+        let frame = json!({"promptFeedback": {"blockReason": "SAFETY"}});
+        let input =
+            futures_util::stream::iter([Ok::<_, ()>(Bytes::from(format!("data: {frame}\n\n")))]);
+        let body = stream_body(
+            input,
+            StreamInfo {
+                provider_name: "Antigravity",
+                message_id: "msg_r".into(),
+                requested_model: "gemini-4-argon-high".into(),
+                signature_context: None,
+                monitor: None,
+                req_id: "test".into(),
+                traffic: None,
+            },
+        );
+        let output = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(output.contains("message_start"));
+        assert!(output.contains("\"stop_reason\":\"refusal\""));
+        assert!(output.contains("message_stop"));
+    }
+
+    #[test]
+    fn gemini_structured_output_uses_response_schema_and_refuses_unsupported_shapes() {
+        let store = SignatureStore::in_memory();
+        let system = json!("s");
+        let wire = || GeminiWire {
+            store: &store,
+            model: "gemini-4-argon-high",
+            system: Some(&system),
+        };
+        let body = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "stream": false,
+            "output_config": {"format": {"type": "json_schema", "schema": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "n"}},
+                "required": ["name"]
+            }}},
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let prepared = prepare_request_with(&body, ToolSchemas::OpenApi, Some(wire())).unwrap();
+        assert_eq!(
+            prepared["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            prepared["generationConfig"]["responseSchema"],
+            json!({
+                "type": "OBJECT",
+                "properties": {"name": {"type": "STRING", "description": "n"}},
+                "required": ["name"]
+            })
+        );
+        let bad = gemini_request(json!({
+            "model": "gemini-4-argon-high",
+            "stream": false,
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "string", "pattern": "x"}}},
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        assert!(prepare_request_with(&bad, ToolSchemas::OpenApi, Some(wire())).is_err());
+        let mut streamed = bad;
+        streamed.stream = true;
+        let prepared = prepare_request_with(&streamed, ToolSchemas::OpenApi, Some(wire())).unwrap();
+        assert!(prepared["generationConfig"].get("responseSchema").is_none());
     }
 }

@@ -152,7 +152,7 @@ async fn renew(refresh_token: &str) -> anyhow::Result<StoredAuth> {
     let body: Value = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT)
-        .user_agent("opencode/latest/2.0.32/cli")
+        .user_agent(super::identity::user_agent().await)
         .build()?
         .post(format!("{}/auth/device/token", console_url()))
         .header("Accept", "application/json")
@@ -179,7 +179,7 @@ pub fn login() -> anyhow::Result<StoredAuth> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT)
-        .user_agent("opencode/latest/2.0.32/cli")
+        .user_agent(super::identity::user_agent_blocking())
         .build()?;
     let device: Value = client
         .post(format!("{console}/auth/device/code"))
