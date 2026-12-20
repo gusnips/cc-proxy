@@ -183,6 +183,7 @@ cc-proxy logout codex --all
 | `cursor`      | Browser polling flow   | Unsupported     | Source, claims, expiry               | Delete proxy credential                |
 | `glm`         | API key entry          | Unsupported     | Env and stored key presence          | Delete proxy credential                |
 | `opencode`    | API key entry (masked) | Unsupported     | Key source and base URL              | Delete stored key                      |
+| `opencode-zen` | Console account or API key | Console account | Accounts, org, expiry, storage | Delete a saved account              |
 
 Examples:
 
@@ -192,6 +193,15 @@ cc-proxy auth device grok
 cc-proxy auth status kimi
 cc-proxy logout cursor
 ```
+
+`cc-proxy login opencode-zen` asks between an OpenCode Console account (the
+same device sign-in as the opencode CLI) and a Console API key. Personal and
+service account keys both work; paste one when asked. `--device` skips the
+choice. Outside a terminal, `login` runs the Console account sign-in. The
+device flow prints and opens the approval page, renews expiring tokens before
+requests, and supports several saved accounts through the shared account
+commands. `CCP_OPENCODE_ZEN_API_KEY` or `OPENCODE_ZEN_API_KEY` pins one key and
+turns saved accounts off.
 
 ### Saved accounts
 

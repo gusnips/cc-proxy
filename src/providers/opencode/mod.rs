@@ -864,10 +864,28 @@ static OPENCODE_CLI: OpenCodeCli = OpenCodeCli;
 struct OpenCodeZenCli;
 
 impl crate::accounts::AccountSupport for OpenCodeZenCli {
-    fn sign_in(&self, _device: bool) -> anyhow::Result<serde_json::Value> {
-        // Zen has one sign-in: the Console's device code, which carries the
-        // approval URL. There is no browser redirect or key paste.
-        let login = zen::login()?;
+    fn sign_in(&self, device: bool) -> anyhow::Result<serde_json::Value> {
+        // The Console signs in with a device code or an API key. Outside a
+        // terminal, and with --device, the device code runs without asking.
+        let login = if device || !crate::prompt::is_interactive() {
+            zen::login()?
+        } else {
+            let methods = [
+                "OpenCode Console account (opens browser)".to_string(),
+                "API key from the Console".to_string(),
+            ];
+            match crate::prompt::choose("How do you want to sign in to OpenCode Zen?", &methods, 0)?
+            {
+                0 => zen::login()?,
+                _ => {
+                    println!(
+                        "Create an API key in the OpenCode Console (https://opencode.ai/console) under API keys. A service account key also works."
+                    );
+                    let key = crate::prompt::read_hidden_line("API key: ")?;
+                    zen::StoredAuth::from_api_key(&key)?
+                }
+            }
+        };
         Ok(serde_json::to_value(login)?)
     }
 

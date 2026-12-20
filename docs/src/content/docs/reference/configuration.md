@@ -350,6 +350,19 @@ Proxy URLs may use `http`, `https`, `socks4`, `socks4a`, `socks5`, or `socks5h`.
 | `OPENCODE_API_KEY`      | `opencode.apiKey`  | unset                           | Fallback API-key variable accepted by the proxy when the CCP-specific variable is unset. |
 | `CCP_OPENCODE_BASE_URL` | `opencode.baseUrl` | `https://opencode.ai/inference/go/openai/v1` | Changes the OpenCode Go API base URL.                                                    |
 
+## OpenCode Zen
+
+| Environment                  | Config key             | Default                              | Purpose                                                                                     |
+| ---------------------------- | ---------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `CCP_OPENCODE_ZEN_API_KEY`   | `opencodeZen.apiKey`   | unset                                | Pins one OpenCode Console API key and disables saved accounts; takes precedence over the next variable and config. |
+| `OPENCODE_ZEN_API_KEY`       | `opencodeZen.apiKey`   | unset                                | Fallback API-key variable when the CCP-specific variable is unset.                          |
+| `CCP_OPENCODE_ZEN_BASE_URL`  | `opencodeZen.baseUrl`  | `https://opencode.ai/inference/openai/v1` | Changes the OpenCode Zen API base URL.                                                 |
+| `CCP_OPENCODE_CONSOLE_URL`   | none                   | `https://opencode.ai/console`        | Changes the Console used for device sign-in and token renewal.                              |
+
+A Console API key saved in `opencodeZen.apiKey` moves into the saved accounts on
+first use. `cc-proxy login opencode-zen` stores new Console accounts or API keys
+under the provider's account store instead.
+
 ## Cursor Agent
 
 | Environment                 | Config key             | Default                  | Purpose                                                         |
