@@ -1,6 +1,6 @@
 [package]
 name = "cc-proxy"
-version = "0.4.26"
+version = "0.4.27"
 description = "Anthropic-compatible proxy for Claude Code provider backends"
 edition = "2024"
 authors = ["Claude Code Proxy contributors"]
@@ -41,8 +41,6 @@ rustls-native-certs = "0.8"
 webpki-roots = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
-boring = "5.7.2"
-hyper-boring = "5.7.2"
 url = "2"
 prost = "0.13"
 flate2 = "1.0"
@@ -61,3 +59,8 @@ hex = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# BoringSSL does not build for native Windows ARM64 through boring-sys 5.7.2.
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+boring = "5.7.2"
+hyper-boring = "5.7.2"

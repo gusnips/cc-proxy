@@ -244,6 +244,7 @@ impl OpenCodeClient {
             );
         }
         if self.bun_tls && url.scheme() == "https" {
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             return super::bun_tls::post(&url, headers, body).await;
         }
         let response = self

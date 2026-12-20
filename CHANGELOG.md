@@ -3,10 +3,11 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
-## v0.4.26 (2026-12-20)
+## v0.4.27 (2026-12-20)
 
 - OpenCode Zen free models now work with a Console account or without signing in. Free requests use the same TLS fingerprint as Bun, so Zen no longer answers them with a false 429 `FreeUsageLimitError` that leaves the account waiting for a reset. A saved account still goes first and falls back to the public credential.
 - OpenCode Responses streams send the reasoning signature again, so Claude Code can replay thinking on the next turn.
+- The Bun TLS fingerprint is available on macOS, Linux and Windows x64. The Windows ARM64 build uses the standard client.
 
 ## v0.4.25 (2026-12-20)
 
