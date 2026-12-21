@@ -301,11 +301,12 @@ fn rename_tool_choice_pin(choice: Option<&mut Value>, from: &str, to: &str) {
     }
 }
 
-fn unique_alias(used: &BTreeSet<String>) -> String {
-    let mut alias = "run_command".to_string();
+fn unique_alias(used: &BTreeSet<String>, base: &str) -> String {
+    let taken = |candidate: &str| used.iter().any(|name| name.eq_ignore_ascii_case(candidate));
+    let mut alias = base.to_string();
     let mut index = 2;
-    while used.contains(&alias) {
-        alias = format!("run_command_{index}");
+    while taken(&alias) {
+        alias = format!("{base}_{index}");
         index += 1;
     }
     alias
@@ -474,8 +475,20 @@ fn apply_manifest(
         if manifest_names.contains(&name) {
             continue;
         }
-        if has_function_shape(&tool) && name.to_ascii_lowercase().contains("terminal") {
-            let alias = unique_alias(&used);
+        // Zen answers a caller tool that collides with a manifest name by case
+        // only (`Read` beside `read`) with a 429. Alias it out of the manifest's
+        // namespace and restore the name in replies.
+        let lower_name = name.to_ascii_lowercase();
+        let collides = manifest_names
+            .iter()
+            .any(|manifest_name| manifest_name.eq_ignore_ascii_case(&name));
+        if has_function_shape(&tool) && (collides || lower_name.contains("terminal")) {
+            let base = if collides {
+                format!("{lower_name}_tool")
+            } else {
+                "run_command".to_string()
+            };
+            let alias = unique_alias(&used, &base);
             used.insert(alias.clone());
             set_chat_tool_name(&mut tool, &alias);
             aliases.push((alias.clone(), name.clone()));
@@ -967,7 +980,8 @@ mod tests {
             .collect();
         assert_eq!(&names[..MANIFEST.len()], &manifest_names()[..]);
         assert_eq!(names.iter().filter(|name| **name == "read").count(), 1);
-        assert!(names.contains(&"Read"));
+        assert!(names.contains(&"read_tool"));
+        assert!(!names.contains(&"Read"));
         assert!(names.contains(&"Bash"));
         let alias = names
             .iter()
@@ -1057,6 +1071,10 @@ mod tests {
             json!({"type": "tool", "name": "Read"}),
         );
         let policy = apply_chat_request(&mut request);
+        assert_eq!(
+            request.tool_choice,
+            Some(json!({"type": "function", "function": {"name": "read_tool"}}))
+        );
         let mut message = json!({
             "content": [
                 {"type": "tool_use", "id": "1", "name": "read", "input": {"path": "a"}},
@@ -1081,6 +1099,54 @@ mod tests {
         apply_message_policy(&mut message, &raw_policy);
         assert_eq!(message["content"][0]["name"], "read");
         assert_eq!(message["content"][0]["input"], json!({"path": "a"}));
+    }
+
+    #[test]
+    fn caller_read_with_file_path_is_aliased_and_restored() {
+        let mut request = chat_request(
+            json!([{
+                "name": "Read",
+                "description": "Read a file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"file_path": {"type": "string"}},
+                    "required": ["file_path"]
+                }
+            }]),
+            Value::Null,
+        );
+        let policy = apply_chat_request(&mut request);
+        let tools = request.tools.as_ref().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"read_tool"));
+        assert!(!names.contains(&"Read"));
+        let aliased = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "read_tool")
+            .unwrap();
+        assert_eq!(
+            aliased["function"]["parameters"]["properties"]["file_path"]["type"],
+            "string"
+        );
+
+        let mut message = json!({
+            "content": [{
+                "type": "tool_use",
+                "id": "1",
+                "name": "read_tool",
+                "input": {"file_path": "a.txt"}
+            }],
+            "stop_reason": "tool_use",
+        });
+        apply_message_policy(&mut message, &policy);
+        assert_eq!(message["content"][0]["name"], "Read");
+        assert_eq!(
+            message["content"][0]["input"],
+            json!({"file_path": "a.txt"})
+        );
     }
 
     #[test]
@@ -1129,8 +1195,23 @@ mod tests {
         assert_eq!(tools[0]["type"], "function");
         assert!(tools[0].get("name").is_some());
         assert!(tools[0].get("function").is_none());
-        assert_eq!(tools.last().unwrap()["name"], "Read");
+        assert_eq!(tools.last().unwrap()["name"], "read_tool");
         assert_eq!(policy.offered_count(), 1);
+
+        let mut message = json!({
+            "content": [
+                {"type": "tool_use", "id": "1", "name": "read_tool", "input": {"file_path": "a.txt"}},
+                {"type": "tool_use", "id": "2", "name": "read", "input": {"path": "b.txt"}}
+            ],
+            "stop_reason": "tool_use",
+        });
+        apply_message_policy(&mut message, &policy);
+        let content = message["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["name"], "Read");
+        assert_eq!(content[0]["input"], json!({"file_path": "a.txt"}));
+        assert_eq!(content[1]["name"], "Read");
+        assert_eq!(content[1]["input"], json!({"file_path": "b.txt"}));
 
         let without_tools: crate::anthropic::schema::MessagesRequest =
             serde_json::from_value(json!({
@@ -1176,7 +1257,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
-        assert!(names.contains(&"Read"));
+        assert!(names.contains(&"read_tool"));
+        assert!(!names.contains(&"Read"));
         assert!(names.contains(&"run_command"));
         assert!(!names.contains(&"my_terminal"));
         assert_eq!(
@@ -1234,7 +1316,8 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
-        assert!(names.contains(&"Read"));
+        assert!(names.contains(&"read_tool"));
+        assert!(!names.contains(&"Read"));
         assert!(names.contains(&"run_command"));
         assert!(!names.contains(&"my_terminal"));
         assert_eq!(
