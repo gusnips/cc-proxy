@@ -3,6 +3,11 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.29 (2026-12-21)
+
+- OpenCode Zen free models now accept the full Claude Code tool list. Every caller tool travels under a snake_case alias and is restored in replies, so the free gate no longer rejects requests containing tools such as `Read`, `ReportFindings` or `ScheduleWakeup`.
+- The monitor header now shows the version of the proxy serving it.
+
 ## v0.4.28 (2026-12-20)
 
 - OpenCode Zen free models now work with Claude Code's tools. A caller tool that differs from the OpenCode manifest only by case, such as `Read`, is sent under an alias and restored in replies, so Zen no longer answers with a false 429 that leaves the account waiting for a reset.

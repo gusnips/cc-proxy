@@ -17,6 +17,10 @@ fn default_snapshot_at() -> SystemTime {
     SystemTime::now()
 }
 
+fn default_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorResponse {
     pub version: u32,
@@ -73,6 +77,9 @@ pub struct MonitorSnapshot {
     pub started_at: SystemTime,
     #[serde(default = "default_snapshot_at")]
     pub snapshot_at: SystemTime,
+    /// Version of the proxy serving this snapshot.
+    #[serde(default = "default_app_version")]
+    pub app_version: String,
     pub uptime: Duration,
     #[serde(default)]
     pub requests_paused: bool,
@@ -92,6 +99,7 @@ impl MonitorSnapshot {
         Self {
             started_at: now,
             snapshot_at: now,
+            app_version: default_app_version(),
             uptime: Duration::ZERO,
             requests_paused: false,
             wait_for_reset: false,
@@ -108,6 +116,7 @@ impl From<MonitorState> for MonitorSnapshot {
         Self {
             started_at: state.started_at,
             snapshot_at: SystemTime::now(),
+            app_version: default_app_version(),
             uptime: state.uptime,
             requests_paused: state.requests_paused,
             wait_for_reset: state.wait_for_reset,

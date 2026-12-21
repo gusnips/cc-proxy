@@ -301,15 +301,56 @@ fn rename_tool_choice_pin(choice: Option<&mut Value>, from: &str, to: &str) {
     }
 }
 
+fn snake_case_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 8);
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch.is_ascii_uppercase() {
+            let prev = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+            let next = chars.get(index + 1).copied();
+            let boundary = index > 0
+                && !out.ends_with('_')
+                && (prev.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    || (prev.is_some_and(|c| c.is_ascii_uppercase())
+                        && next.is_some_and(|c| c.is_ascii_lowercase())));
+            if boundary {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn alias_base(name: &str) -> String {
+    let snake = snake_case_name(name);
+    if snake.contains("terminal") {
+        "run_command".to_string()
+    } else {
+        format!("{snake}_tool")
+    }
+}
+
 fn unique_alias(used: &BTreeSet<String>, base: &str) -> String {
     let taken = |candidate: &str| used.iter().any(|name| name.eq_ignore_ascii_case(candidate));
-    let mut alias = base.to_string();
-    let mut index = 2;
-    while taken(&alias) {
-        alias = format!("{base}_{index}");
+    let mut index = 1;
+    loop {
+        let suffix = if index == 1 {
+            String::new()
+        } else {
+            format!("_{index}")
+        };
+        let keep = 64usize.saturating_sub(suffix.len());
+        let alias = format!("{}{suffix}", base.chars().take(keep).collect::<String>());
+        if !taken(&alias) {
+            return alias;
+        }
         index += 1;
     }
-    alias
 }
 
 fn chat_tools_to_responses(tools: &[Value]) -> Vec<Value> {
@@ -475,20 +516,13 @@ fn apply_manifest(
         if manifest_names.contains(&name) {
             continue;
         }
-        // Zen answers a caller tool that collides with a manifest name by case
-        // only (`Read` beside `read`) with a 429. Alias it out of the manifest's
-        // namespace and restore the name in replies.
-        let lower_name = name.to_ascii_lowercase();
-        let collides = manifest_names
-            .iter()
-            .any(|manifest_name| manifest_name.eq_ignore_ascii_case(&name));
-        if has_function_shape(&tool) && (collides || lower_name.contains("terminal")) {
-            let base = if collides {
-                format!("{lower_name}_tool")
-            } else {
-                "run_command".to_string()
-            };
-            let alias = unique_alias(&used, &base);
+        // Zen's free gate refuses caller tool declarations by name: a manifest
+        // name differing only by case, `terminal`, and some caller tool name
+        // combinations like `ReportFindings` with `ScheduleWakeup`. Send every
+        // caller tool under a snake_case alias out of those names and restore
+        // the original name in replies.
+        if has_function_shape(&tool) {
+            let alias = unique_alias(&used, &alias_base(&name));
             used.insert(alias.clone());
             set_chat_tool_name(&mut tool, &alias);
             aliases.push((alias.clone(), name.clone()));
@@ -982,7 +1016,8 @@ mod tests {
         assert_eq!(names.iter().filter(|name| **name == "read").count(), 1);
         assert!(names.contains(&"read_tool"));
         assert!(!names.contains(&"Read"));
-        assert!(names.contains(&"Bash"));
+        assert!(names.contains(&"bash_tool"));
+        assert!(!names.contains(&"Bash"));
         let alias = names
             .iter()
             .find(|name| name.starts_with("run_command"))
@@ -1146,6 +1181,68 @@ mod tests {
         assert_eq!(
             message["content"][0]["input"],
             json!({"file_path": "a.txt"})
+        );
+    }
+
+    #[test]
+    fn caller_tools_outside_the_manifest_are_aliased_and_restored() {
+        let mut request = chat_request(
+            json!([
+                {"name": "ReportFindings", "input_schema": {"type": "object"}},
+                {"name": "ScheduleWakeup", "input_schema": {"type": "object"}},
+                {"name": "DeferredToolPlaceholder", "input_schema": {"type": "object"}},
+                {"name": "HTTPServer", "input_schema": {"type": "object"}}
+            ]),
+            Value::Null,
+        );
+        let policy = apply_chat_request(&mut request);
+        let names: Vec<&str> = request
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        for alias in [
+            "report_findings_tool",
+            "schedule_wakeup_tool",
+            "deferred_tool_placeholder_tool",
+            "http_server_tool",
+        ] {
+            assert!(names.contains(&alias), "{alias} missing");
+        }
+        for original in [
+            "ReportFindings",
+            "ScheduleWakeup",
+            "DeferredToolPlaceholder",
+            "HTTPServer",
+        ] {
+            assert!(!names.contains(&original), "{original} stayed raw");
+        }
+
+        let mut message = json!({
+            "content": [
+                {"type": "tool_use", "id": "1", "name": "report_findings_tool", "input": {"findings": []}},
+                {"type": "tool_use", "id": "2", "name": "schedule_wakeup_tool", "input": {"delaySeconds": 60}}
+            ],
+            "stop_reason": "tool_use",
+        });
+        apply_message_policy(&mut message, &policy);
+        let content = message["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["name"], "ReportFindings");
+        assert_eq!(content[0]["input"], json!({"findings": []}));
+        assert_eq!(content[1]["name"], "ScheduleWakeup");
+        assert_eq!(content[1]["input"], json!({"delaySeconds": 60}));
+
+        let mut pinned = chat_request(
+            json!([{"name": "ScheduleWakeup", "input_schema": {"type": "object"}}]),
+            json!({"type": "tool", "name": "ScheduleWakeup"}),
+        );
+        apply_chat_request(&mut pinned);
+        assert_eq!(
+            pinned.tool_choice,
+            Some(json!({"type": "function", "function": {"name": "schedule_wakeup_tool"}}))
         );
     }
 

@@ -1175,6 +1175,14 @@ fn render_activity(
     render_events(frame, root[3], &state.recent);
 }
 
+fn header_badge(face: &str, state: &MonitorSnapshot) -> String {
+    if state.app_version.is_empty() {
+        format!(" {face} cc-proxy ")
+    } else {
+        format!(" {face} cc-proxy v{} ", state.app_version)
+    }
+}
+
 fn render_header(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
@@ -1190,7 +1198,7 @@ fn render_header(
         if let Some(banner) = banner {
             let mut spans = vec![
                 Span::styled(
-                    format!(" {face} cc-proxy "),
+                    header_badge(face, state),
                     Style::default()
                         .fg(BG)
                         .bg(mood.color())
@@ -1233,7 +1241,7 @@ fn render_header(
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
-                    format!(" {face} cc-proxy "),
+                    header_badge(face, state),
                     Style::default()
                         .fg(BG)
                         .bg(mood.color())
@@ -1259,7 +1267,7 @@ fn render_header(
     let label = Style::default().fg(DIM);
     let value = Style::default().fg(WHITE).add_modifier(Modifier::BOLD);
     let mut left_spans = vec![Span::styled(
-        format!(" {face} cc-proxy "),
+        header_badge(face, state),
         Style::default()
             .fg(BG)
             .bg(mood.color())
@@ -3897,6 +3905,10 @@ mod tests {
         let state = MonitorSnapshot::empty();
         let text = buffer_text(&draw(100, 24, |frame| render(frame, &mut app, &state)));
         assert!(text.contains("Proxy off. Press s to start it"), "{text}");
+        assert!(
+            text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "{text}"
+        );
         assert!(text.contains("s start proxy"), "{text}");
         assert!(!text.contains("active  up"), "{text}");
 
@@ -4018,7 +4030,12 @@ mod tests {
             render_header(frame, frame.area(), &app, &state)
         });
 
-        assert!(buffer_text(&header).contains("http://[::]:18765"));
+        let text = buffer_text(&header);
+        assert!(text.contains("http://[::]:18765"), "{text}");
+        assert!(
+            text.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "{text}"
+        );
     }
 
     #[test]
