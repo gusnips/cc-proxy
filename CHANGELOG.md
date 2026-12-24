@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for cc-proxy.
 ---
 
+## v0.4.30 (2026-12-24)
+
+- A chat that used a Gemini model through Antigravity now keeps working after you turn cc-proxy off or switch to Claude. Gemini tool calls carried an extra `thoughtSignature` field that Claude Code saved in the chat, and Anthropic answered every later message, `/compact` included, with 400 `Extra inputs are not permitted`. Replies no longer include the field, and cc-proxy removes it from older chats it sends to Claude.
+
 ## v0.4.29 (2026-12-21)
 
 - OpenCode Zen free models now accept the full Claude Code tool list. Every caller tool travels under a snake_case alias and is restored in replies, so the free gate no longer rejects requests containing tools such as `Read`, `ReportFindings` or `ScheduleWakeup`.

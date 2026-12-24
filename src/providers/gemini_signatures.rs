@@ -1,11 +1,12 @@
 //! Persistent memory for Gemini thought signatures.
 //!
 //! Gemini 3+ requires a `thoughtSignature` on function calls and thinking
-//! parts. Anthropic clients have no field for it on tool calls (Claude Code
-//! strips it), so the proxy remembers it by tool call id and by the reply
-//! that carried it, and puts it back on the next request. Signatures stay
-//! valid for the life of a conversation, so entries are bounded by an LRU cap
-//! rather than a clock, and the store survives restarts.
+//! parts. Anthropic has no field for it on tool calls and rejects a history
+//! that carries one, so replies never include it. The proxy remembers it by
+//! tool call id and by the reply that carried it, and puts it back on the
+//! next request. Signatures stay valid for the life of a conversation, so
+//! entries are bounded by an LRU cap rather than a clock, and the store
+//! survives restarts.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
