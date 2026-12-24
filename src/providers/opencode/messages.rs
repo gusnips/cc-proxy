@@ -29,7 +29,26 @@ pub fn prepare_request(
     if model == "minimax-m3" && translated.get("thinking").is_none() {
         translated["thinking"] = serde_json::json!({"type": "adaptive"});
     }
+    strip_thought_signatures(&mut translated);
     Ok(translated)
+}
+
+/// Gemini replies from cc-proxy before v0.4.30 left a `thoughtSignature` on
+/// tool calls. Clients saved it, and Anthropic answers 400 "Extra inputs are
+/// not permitted" to a history that carries it.
+fn strip_thought_signatures(body: &mut serde_json::Value) {
+    let messages = body
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut);
+    for block in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get_mut("content")?.as_array_mut())
+        .flatten()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        block.remove("thoughtSignature");
+    }
 }
 
 /// Collects an Anthropic Messages SSE stream into the non-streaming message
@@ -512,6 +531,30 @@ impl<S> Drop for MessagesStreamState<S> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn saved_gemini_tool_calls_lose_their_signature() {
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "model": "claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "call_1", "name": "Bash",
+                    "input": {"thoughtSignature": "caller data"}, "thoughtSignature": "sig"
+                }]}
+            ]
+        }))
+        .unwrap();
+        let translated = prepare_request(&body, "claude-opus-5-6").unwrap();
+        assert_eq!(translated["messages"][0]["content"], "go");
+        assert_eq!(
+            translated["messages"][1]["content"],
+            json!([{
+                "type": "tool_use", "id": "call_1", "name": "Bash",
+                "input": {"thoughtSignature": "caller data"}
+            }])
+        );
+    }
 
     #[test]
     fn minimax_m3_defaults_to_adaptive_thinking_without_overriding_the_caller() {

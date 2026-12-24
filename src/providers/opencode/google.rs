@@ -343,12 +343,8 @@ fn gemini_parts(
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                 let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
                 let args = if input.is_object() { input } else { json!({}) };
-                let signature = block
-                    .get("thoughtSignature")
-                    .and_then(Value::as_str)
-                    .filter(|signature| !signature.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| store.tool_signature(id))
+                let signature = store
+                    .tool_signature(id)
                     .unwrap_or_else(|| SKIP_THOUGHT_SIGNATURE.to_string());
                 parts.push(json!({
                     "functionCall": { "id": id, "name": name, "args": args },
@@ -1276,19 +1272,15 @@ pub fn accumulate_response(
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
                         .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH);
-                    let mut block = json!({
+                    if let (Some(signature), Some(context)) = (signature, signature_context) {
+                        context.store.cache_tool_signature(&id, signature);
+                    }
+                    tool_uses.push(json!({
                         "type": "tool_use",
                         "id": id,
                         "name": name,
                         "input": args
-                    });
-                    if let Some(signature) = signature {
-                        block["thoughtSignature"] = Value::String(signature.to_string());
-                        if let Some(context) = signature_context {
-                            context.store.cache_tool_signature(&id, signature);
-                        }
-                    }
-                    tool_uses.push(block);
+                    }));
                 }
             }
         }
@@ -1800,17 +1792,10 @@ where
                     .get("thoughtSignature")
                     .and_then(Value::as_str)
                     .filter(|signature| signature.len() >= MIN_SIGNATURE_LENGTH);
-                let mut content_block = json!({
-                    "type": "tool_use",
-                    "id": id,
-                    "name": name,
-                    "input": {}
-                });
-                if let Some(signature) = signature {
-                    content_block["thoughtSignature"] = Value::String(signature.to_string());
-                    if let Some(context) = self.signature_context.as_ref() {
-                        context.store.cache_tool_signature(&id, signature);
-                    }
+                if let (Some(signature), Some(context)) =
+                    (signature, self.signature_context.as_ref())
+                {
+                    context.store.cache_tool_signature(&id, signature);
                 }
                 emit_sse(
                     out,
@@ -1818,7 +1803,12 @@ where
                     &json!({
                         "type": "content_block_start",
                         "index": index,
-                        "content_block": content_block
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": {}
+                        }
                     }),
                 );
                 emit_sse(
@@ -2487,8 +2477,10 @@ mod tests {
         assert_eq!(acc["content"][0]["thinking"], "thinking...");
         assert_eq!(acc["content"][0]["signature"], thinking_sig.as_str());
         assert_eq!(acc["content"][1]["text"], "answer");
-        assert_eq!(acc["content"][2]["id"], "call_1");
-        assert_eq!(acc["content"][2]["thoughtSignature"], tool_sig.as_str());
+        assert_eq!(
+            acc["content"][2],
+            json!({"type": "tool_use", "id": "call_1", "name": "bash", "input": {"cmd": "ls"}})
+        );
         assert_eq!(
             store.tool_signature("call_1").as_deref(),
             Some(tool_sig.as_str())
@@ -2584,7 +2576,9 @@ mod tests {
         );
         let output = String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(output.contains(&thinking_sig));
-        assert!(output.contains(&tool_sig));
+        // Clients save the block as sent, and Anthropic rejects unknown fields.
+        assert!(!output.contains("thoughtSignature"));
+        assert!(!output.contains(&tool_sig));
         assert!(output.contains("\"stop_reason\":\"tool_use\""));
         assert!(output.contains("\"output_tokens\":10"));
         assert!(output.contains("\"input_tokens\":60"));
